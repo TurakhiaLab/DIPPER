@@ -1204,10 +1204,14 @@ void UnrootedTree::collapseToSplitsDisplayedIn(const UnrootedTree& other) {
 std::string UnrootedTree::toNewick() const {
     if (m_nodes.empty()) return ";";
     UnrootedNode* start = nullptr;
-    for (const auto& p : m_nodes) {
-        if (p.second->degree() > 1) {
-            start = p.second;
-            break;
+    if (m_root && m_root->degree() > 1) {
+        start = m_root;
+    } else {
+        for (const auto& p : m_nodes) {
+            if (p.second->degree() > 1) {
+                start = p.second;
+                break;
+            }
         }
     }
     if (!start) start = m_nodes.begin()->second;

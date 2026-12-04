@@ -19,6 +19,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <boost/program_options.hpp> 
 #include "../src/kseq.h"
@@ -139,10 +140,10 @@ void parseArguments(int argc, char** argv)
         ("no-trim",
         "Disable gappy column trimming for aligned MSA input.")
 
-        ("update-bl", "Update branch lengths of a tree with DIPPER-computed distances without changing topology")
+        ("no-update-bl", "Skip re-estimating backbone tree branch lengths from MSA before placement with --add")
 
         ("seed", po::value<std::string>(),
-        "Random seed for tip selection in --update-bl (default: 0)")
+        "Random seed for backbone tip ordering in --add (default: 0)")
 
         ("node-dist",           po::value<std::string>(),
         "find distance between a tip into trees, differ by one placement")
@@ -376,10 +377,6 @@ int main(int argc, char** argv) {
         std::cerr << "ERROR: Input tree file is required for adding query to a backbone tree.\n";
         return 1;
     }
-    if (vm.count("update-bl") && treeFile == "") {
-        std::cerr << "ERROR: Input tree (--input-tree/-t) is required for --update-bl.\n";
-        return 1;
-    }
 
     std::string treeFile2 = "";
     try {treeFile2 = vm["input-tree-2"].as<std::string>();}
@@ -408,9 +405,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    bool updateBranchLengths = false;
+    bool noUpdateBl = vm.count("no-update-bl") > 0;
     bool updateBranchLengths_old = false;
-    if (vm.count("update-bl")) updateBranchLengths = true;
 
     uint64_t seed = 0;
     if (vm.count("seed")) {
@@ -560,7 +556,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (updateBranchLengths) {
+    if (add) {
+        /* Load backbone tree from file, validate against input sequences, and place queries. */
         std::ifstream treeFileStream(treeFile);
         if (!treeFileStream) {
             std::cerr << "ERROR: Unable to open input tree file: " << treeFile << "\n";
@@ -568,195 +565,205 @@ int main(int argc, char** argv) {
         }
         std::string newickTree;
         std::getline(treeFileStream, newickTree);
-        UnrootedTree *t = new UnrootedTree(newickTree);
-        std::cerr << "Tree loaded successfully with " << t->numNodes() << " nodes.\n";
-        std::unordered_map<std::string, bool> namesInTree;
-        for (auto &a: t->getNodes()){
-            if (a.second->is_leaf()) {
-                namesInTree[a.second->name] = true;
-            }
-        }
 
-        std::vector<std::string> seqs, namesDump, names;
-        readSequences(vm, seqs, namesDump, namesInTree);
-        if (in == "m" && !vm.count("no-trim") && (params.range.first <= 0 && params.range.second == -1)) {
-            double trimGaps = vm["trim-gaps"].as<double>();
-            MsaFilter::trimGappyColumns(seqs, trimGaps, isProtein);
-        }
-
-        size_t numSequences = seqs.size();
-        names.resize(numSequences);
-        std::vector<int> ids(numSequences);
-        for(int i=0;i<numSequences;i++) ids[i]=i;
-        std::mt19937 rnd(time(NULL));
-        std::shuffle(ids.begin(),ids.end(),rnd);
-
-
-        /* print all sequences */
-        std::cerr << "Read " << seqs.size() << " sequences from input file.\n";
-        assert(seqs.size() > 0 && "No sequences found in the input file.");
-
-        
-    
-
-        // if (in == "r" && out == "t") {
-        //     uint64_t ** twoBitCompressedSeqs = new uint64_t*[numSequences];
-        //     uint64_t * seqLengths = new uint64_t[numSequences];
-        //     tbb::parallel_for(tbb::blocked_range<int>(0, numSequences), [&](tbb::blocked_range<int> range) {
-        //         for (int idx_ = range.begin(); idx_ < range.end(); ++idx_) {
-        //             size_t i = static_cast<size_t>(idx_);
-        //             int newId = idMap[i];
-        //             uint64_t twoBitCompressedSize = (seqs[i].size() + 31) / 32;
-        //             uint64_t * twoBitCompressed = new uint64_t[twoBitCompressedSize];
-        //             twoBitCompressor(seqs[i], seqs[i].size(), twoBitCompressed);
-        //             seqLengths[newId] = seqs[i].size();
-        //             twoBitCompressedSeqs[newId] = twoBitCompressed;
-        //         }
-        //     });
-        //     MashPlacement::mashDeviceArrays.allocateDeviceArrays(twoBitCompressedSeqs, seqLengths, numSequences, params);
-        //     MashPlacement::mashDeviceArrays.sketchConstructionOnGpu(params);
-        //     MashPlacement::njDeviceArrays.getDismatrix(
-        //         numSequences, params, MashPlacement::mashDeviceArrays,
-        //         MashPlacement::matrixReader, MashPlacement::msaDeviceArrays
-        //     );
-        //     std::cerr << "Distance matrix construction completed on GPU\n";
-        // } 
-        if (in == "m" && out == "t") {
-            uint64_t ** fourBitCompressedSeqs = new uint64_t*[numSequences];
-            uint64_t * seqLengths = new uint64_t[numSequences];
-            bool alignmentLengthModify = false;
-            if (params.range.first > 0 || params.range.second > -1) alignmentLengthModify=true;
-            tbb::parallel_for(tbb::blocked_range<int>(0, numSequences), [&](tbb::blocked_range<int> range){
-            for (int idx_= range.begin(); idx_ < range.end(); ++idx_) {
-                uint64_t i = static_cast<uint64_t>(idx_);
-                int localSeqLength = seqs[i].size();
-                if (alignmentLengthModify) {
-                    if (params.range.second > -1) localSeqLength=params.range.second+1;
-                    if (params.range.first > 0) localSeqLength-=params.range.first;
-                }
-                uint64_t fourBitCompressedSize = (localSeqLength+15)/16;
-                uint64_t * fourBitCompressed = new uint64_t[fourBitCompressedSize];
-                fourBitCompressor(seqs[i], seqs[i].size(), fourBitCompressed, params.range.first, params.range.second);
-                
-                seqLengths[ids[i]] = localSeqLength;
-                fourBitCompressedSeqs[ids[i]] = fourBitCompressed;
-                names[ids[i]] = namesDump[i];
-            }});
-            
-            /* Validation 
-            // print all edges in the tree
-            std::set<int> edgeIds;
-            for (auto &a: t->getNodes()){
-                for (auto &b: a.second->neighbors) {
-                    edgeIds.insert(b.edge_id);
-                }
-            }
-
-            std::cout << "Number of edges in the tree: " << edgeIds.size() << std::endl;
-            for (auto &e: edgeIds) {
-                std::cout << e << std::endl;
-            }
-            */
-            /* Add root between first two tips */
-            // std::set<UnrootedEdge> edgeIds;
-            std::vector<UnrootedNode*> path = t->nodesBetween(names[0], names[1]);
-            t->rootBetween(path[path.size()/2-1]->name, path[path.size()/2]->name);
-
-            // Print tree after rooting
-            // edgeIds.clear();
-            // for (auto &a: t->getNodes()){
-            //     for (auto &b: a.second->neighbors) {
-            //         std::cout << b.edge_id << " from " << a.second->name << " to " << b.node->name << std::endl;
-            //     }
-            // }
-
-            // // print root 
-            // std::cout << "Root: " << t->m_root->name << std::endl;
-            // for (auto &a: t->m_root->neighbors){
-            //     std::cout << a.edge_id  << std::endl;
-            // }
-
-            std::vector<int> edgeIdsMappingToNewTreeEdges(t->numEdges(),-1);
-            MashPlacement::msaDeviceArrays.allocateDeviceArrays(fourBitCompressedSeqs, seqLengths, numSequences, params);
-            MashPlacement::kplacementDeviceArrays.allocateDeviceArrays(numSequences);
-            MashPlacement::kplacementDeviceArrays.estimateBranchLengthsFromTopology(params, MashPlacement::mashDeviceArrays, MashPlacement::matrixReader, MashPlacement::msaDeviceArrays, edgeIdsMappingToNewTreeEdges, t, names);
-            
-            /* update edge lengths in the tree */
-            MashPlacement::kplacementDeviceArrays.printTree(names, output_, t, edgeIdsMappingToNewTreeEdges);
-        } 
-
-        
-
-
-        
-        
-        // else {
-        //     std::cerr << "ERROR: --update-bl requires input format 'r' (raw) or 'm' (aligned) with output format 't' (tree).\n";
-        //     return 1;
-        // }
-
-        // double * h_mashdist = new double[1ll * numSequences * numSequences];
-        // cudaMemcpy(h_mashdist, MashPlacement::njDeviceArrays.d_mashDist,
-        //            sizeof(double) * 1ll * numSequences * numSequences, cudaMemcpyDeviceToHost);
-
-        // MashPlacement::kplacementDeviceArrays.allocateDeviceArrays(numSequences, numSequences);
-        // MashPlacement::kplacementDeviceArrays.updateBranchLengthsFromTopology(
-        //     t, h_mashdist, numSequences, seed, params,
-        //     MashPlacement::mashDeviceArrays, MashPlacement::matrixReader, MashPlacement::msaDeviceArrays
-        // );
-
-        // std::vector<std::string> placementNames(numSequences);
-        // std::vector<int> tip_order = t->getPlacementOrder(seed);
-        // for (size_t i = 0; i < numSequences; i++) {
-        //     Node* n = t->getNodeByIdx(tip_order[i]);
-        //     placementNames[i] = n ? n->name : "";
-        // }
-        // MashPlacement::kplacementDeviceArrays.printTree(placementNames, output_);
-        // output_.close();
-
-        // delete[] h_mashdist;
-        // MashPlacement::kplacementDeviceArrays.deallocateDeviceArrays();
-        // MashPlacement::njDeviceArrays.deallocateDeviceArrays();
-        // if (in == "r") MashPlacement::mashDeviceArrays.deallocateDeviceArrays();
-        // else MashPlacement::msaDeviceArrays.deallocateDeviceArrays();
-
-        return 0;
-    }
-
-    if (add) {
-        /* Load backbone tree from file and build name/index mapping. */
-        std::ifstream treeFileStream(treeFile);
-        if (!treeFileStream) {
-            std::cerr << "ERROR: Unable to open input tree file: " << treeFile << "\n";
-            return 1;
-        }
         std::vector<std::string> seqs, names, namesDump;
         readSequences(vm, seqs, namesDump);
+        if (seqs.empty()) {
+            std::cerr << "ERROR: No sequences found in input file.\n";
+            return 1;
+        }
         if (in == "m" && !vm.count("no-trim") && (params.range.first <= 0 && params.range.second == -1)) {
             double trimGaps = vm["trim-gaps"].as<double>();
             MsaFilter::trimGappyColumns(seqs, trimGaps, isProtein);
         }
         std::cerr << "Read " << seqs.size() << " sequences from input file.\n";
-        assert(seqs.size() > 0 && "No sequences found in the input file.");
 
-        std::string newickTree;
-        std::getline(treeFileStream, newickTree);
+        if (in == "m" && out == "t" && !noUpdateBl) {
+            /* Default MSA --add mode: re-estimate backbone branch lengths from MSA first,
+               then place any extra sequences onto the updated backbone without changing topology. */
+            UnrootedTree *t = new UnrootedTree(newickTree);
+            std::cerr << "Tree loaded successfully with " << t->numNodes() << " nodes.\n";
+            if (t->numLeaves() < 2) {
+                std::cerr << "ERROR: Backbone tree must contain at least 2 leaves.\n";
+                delete t;
+                return 1;
+            }
+
+            std::unordered_set<std::string> treeLeaves;
+            for (auto &a : t->getNodes()) {
+                if (a.second->is_leaf()) {
+                    treeLeaves.insert(a.second->name);
+                }
+            }
+
+            std::vector<size_t> backboneIndices;
+            std::vector<size_t> queryIndices;
+            std::unordered_set<std::string> seenTreeLeaves;
+            backboneIndices.reserve(treeLeaves.size());
+
+            for (size_t i = 0; i < namesDump.size(); i++) {
+                if (treeLeaves.find(namesDump[i]) != treeLeaves.end()) {
+                    if (!seenTreeLeaves.insert(namesDump[i]).second) {
+                        std::cerr << "ERROR: Duplicate sequence '" << namesDump[i]
+                                  << "' found in input MSA for backbone tree tip.\n";
+                        delete t;
+                        return 1;
+                    }
+                    backboneIndices.push_back(i);
+                } else {
+                    queryIndices.push_back(i);
+                }
+            }
+
+            std::vector<std::string> missingLeaves;
+            for (const auto &leafName : treeLeaves) {
+                if (seenTreeLeaves.find(leafName) == seenTreeLeaves.end()) {
+                    missingLeaves.push_back(leafName);
+                }
+            }
+            if (!missingLeaves.empty()) {
+                std::cerr << "ERROR: Input MSA is missing " << missingLeaves.size()
+                          << " sequence(s) present in the input tree (e.g., '"
+                          << missingLeaves[0] << "').\n";
+                delete t;
+                return 1;
+            }
+
+            size_t backboneSize = backboneIndices.size();
+            size_t totalNumSequences = seqs.size();
+
+            if (seed != 0) {
+                std::mt19937_64 rnd(seed);
+                std::shuffle(backboneIndices.begin(), backboneIndices.end(), rnd);
+            } else {
+                // Order backbone tips via DFS traversal of the input tree so closely
+                // related tips are placed sequentially along existing branches.
+                std::unordered_map<std::string, size_t> leafNameToOrigIdx;
+                leafNameToOrigIdx.reserve(backboneSize);
+                for (size_t origIdx : backboneIndices) {
+                    leafNameToOrigIdx[namesDump[origIdx]] = origIdx;
+                }
+                UnrootedNode* dfsStart = nullptr;
+                for (const auto &kv : t->getNodes()) {
+                    if (kv.second->is_leaf()) {
+                        dfsStart = kv.second;
+                        break;
+                    }
+                }
+                std::vector<size_t> dfsOrdered;
+                dfsOrdered.reserve(backboneSize);
+                for (UnrootedNode* u : t->dfs(dfsStart)) {
+                    if (u->is_leaf()) {
+                        auto it = leafNameToOrigIdx.find(u->name);
+                        if (it != leafNameToOrigIdx.end()) {
+                            dfsOrdered.push_back(it->second);
+                        }
+                    }
+                }
+                if (dfsOrdered.size() == backboneSize) {
+                    backboneIndices = std::move(dfsOrdered);
+                }
+            }
+
+            std::vector<size_t> orderedOrigIdx;
+            orderedOrigIdx.reserve(totalNumSequences);
+            orderedOrigIdx.insert(orderedOrigIdx.end(), backboneIndices.begin(), backboneIndices.end());
+            orderedOrigIdx.insert(orderedOrigIdx.end(), queryIndices.begin(), queryIndices.end());
+
+            names.resize(totalNumSequences);
+            uint64_t **fourBitCompressedSeqs = new uint64_t*[totalNumSequences];
+            uint64_t *seqLengths = new uint64_t[totalNumSequences];
+            bool alignmentLengthModify = (params.range.first > 0 || params.range.second > -1);
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, totalNumSequences), [&](tbb::blocked_range<size_t> range) {
+                for (size_t newId = range.begin(); newId < range.end(); ++newId) {
+                    size_t origIdx = orderedOrigIdx[newId];
+                    int localSeqLength = seqs[origIdx].size();
+                    if (alignmentLengthModify) {
+                        if (params.range.second > -1) localSeqLength = params.range.second + 1;
+                        if (params.range.first > 0) localSeqLength -= params.range.first;
+                    }
+                    uint64_t fourBitCompressedSize = isProtein ? (localSeqLength + 7) / 8 : (localSeqLength + 15) / 16;
+                    uint64_t *fourBitCompressed = new uint64_t[fourBitCompressedSize];
+                    fourBitCompressor(seqs[origIdx], seqs[origIdx].size(), fourBitCompressed,
+                                      params.range.first, params.range.second, isProtein);
+                    seqLengths[newId] = localSeqLength;
+                    fourBitCompressedSeqs[newId] = fourBitCompressed;
+                    names[newId] = namesDump[origIdx];
+                }
+            });
+
+            std::vector<UnrootedEdge> initEdges = t->edgesBetween(names[0], names[1]);
+            assert(!initEdges.empty() && "No path found between initial tips in backbone tree.");
+            const UnrootedEdge& midEdge = initEdges[initEdges.size() / 2];
+            t->rootBetween(midEdge.from->name, midEdge.to->name);
+
+            std::vector<int> edgeIdsMappingToNewTreeEdges(t->numEdges(), -1);
+            MashPlacement::msaDeviceArrays.allocateDeviceArrays(fourBitCompressedSeqs, seqLengths, totalNumSequences, params);
+            MashPlacement::kplacementDeviceArrays.allocateDeviceArrays(totalNumSequences, static_cast<int>(backboneSize));
+            MashPlacement::kplacementDeviceArrays.estimateBranchLengthsFromTopology(
+                params,
+                MashPlacement::mashDeviceArrays,
+                MashPlacement::matrixReader,
+                MashPlacement::msaDeviceArrays,
+                edgeIdsMappingToNewTreeEdges,
+                t,
+                names
+            );
+
+            if (totalNumSequences > backboneSize) {
+                MashPlacement::kplacementDeviceArrays.addQuery(
+                    params,
+                    MashPlacement::mashDeviceArrays,
+                    MashPlacement::matrixReader,
+                    MashPlacement::msaDeviceArrays,
+                    /*resetBackboneIdx=*/false
+                );
+                MashPlacement::kplacementDeviceArrays.printTree(names, output_);
+            } else {
+                MashPlacement::kplacementDeviceArrays.printTree(names, output_, t, edgeIdsMappingToNewTreeEdges);
+            }
+            output_.close();
+            delete t;
+            return 0;
+        }
+
+        /* --no-update-bl or unaligned (-i r) mode: keep original backbone branch lengths. */
         Tree *t = new Tree(newickTree, namesDump.size());
-        std::cerr << "Tree loaded successfully with "<< t->allNodes.size()<<" nodes and root " << t->root->name << ".\n";
+        std::cerr << "Tree loaded successfully with " << t->allNodes.size() << " nodes and root " << t->root->name << ".\n";
         size_t backboneSize = t->m_numLeaves;
         size_t numSequences = seqs.size();
 
         std::unordered_map<int, int> idMap;
+        std::unordered_set<std::string> matchedLeaves;
 
         names.resize(backboneSize);
-        for (int i=0; i<numSequences;i++){
-            if (t->allNodes.find(namesDump[i]) == t->allNodes.end()) {
+        for (int i = 0; i < (int)numSequences; i++) {
+            auto nodeIt = t->allNodes.find(namesDump[i]);
+            if (nodeIt == t->allNodes.end()) {
                 names.push_back(namesDump[i]);
-                idMap[i] = names.size()-1;
+                idMap[i] = names.size() - 1;
             } else {
-                names[t->allNodes[namesDump[i]]->idx] = namesDump[i];
-                idMap[i]=t->allNodes[namesDump[i]]->idx;
+                if (!matchedLeaves.insert(namesDump[i]).second) {
+                    std::cerr << "ERROR: Duplicate sequence '" << namesDump[i]
+                              << "' found in input file for backbone tree tip.\n";
+                    delete t;
+                    return 1;
+                }
+                names[nodeIt->second->idx] = namesDump[i];
+                idMap[i] = nodeIt->second->idx;
             }
+        }
+
+        if (matchedLeaves.size() != backboneSize) {
+            for (const auto &kv : t->allNodes) {
+                if (kv.second->is_leaf_new() && matchedLeaves.find(kv.first) == matchedLeaves.end()) {
+                    std::cerr << "ERROR: Input sequence file is missing tip '" << kv.first
+                              << "' present in the backbone tree.\n";
+                    break;
+                }
+            }
+            delete t;
+            return 1;
         }
 
         /* Unaligned input: 2-bit compress, build MASH sketches, then k-closest placement. */
@@ -801,9 +808,9 @@ int main(int argc, char** argv) {
                     if (params.range.second > -1) localSeqLength=params.range.second+1;
                     if (params.range.first > 0) localSeqLength-=params.range.first;
                 }
-                uint64_t fourBitCompressedSize = (localSeqLength+15)/16;
+                uint64_t fourBitCompressedSize = isProtein ? (localSeqLength+7)/8 : (localSeqLength+15)/16;
                 uint64_t * fourBitCompressed = new uint64_t[fourBitCompressedSize];
-                fourBitCompressor(seqs[i], seqs[i].size(), fourBitCompressed, params.range.first, params.range.second);
+                fourBitCompressor(seqs[i], seqs[i].size(), fourBitCompressed, params.range.first, params.range.second, isProtein);
                 
                 
                 int newId = idMap[i];
@@ -819,7 +826,9 @@ int main(int argc, char** argv) {
             std::cerr << "Adding new sequnces only supported with input aligned and unaligned sequences\n";
             exit(1);
         }
-        return;
+        output_.close();
+        delete t;
+        return 0;
     }
 
     /* Aligned FASTA -> Newick tree. */

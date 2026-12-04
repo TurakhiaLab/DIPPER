@@ -214,7 +214,8 @@ namespace MashPlacement
             Param& params,
             const MashDeviceArrays& mashDeviceArrays,
             MatrixReader& matrixReader,
-            const MSADeviceArrays& msaDeviceArrays
+            const MSADeviceArrays& msaDeviceArrays,
+            bool resetBackboneIdx = true
         );
 
         // ---- Iterative (one-at-a-time) placement API -------------------------

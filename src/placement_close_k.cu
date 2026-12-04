@@ -81,7 +81,7 @@ __global__ void initializeID(
     {
         for (int i = 0; i < 5; i++)
         {
-            d_closest_dis[idx * 5 + i] = 2;
+            d_closest_dis[idx * 5 + i] = 1e9;
             d_closest_id[idx * 5 + i] = -1;
         }
     }
@@ -168,7 +168,7 @@ void MashPlacement::KPlacementDeviceArrays::initializeDeviceArrays(Tree *t)
     {
         h_e[i] = -1;
         h_nxt[i] = -1;
-        h_len[i] = 2;
+        h_len[i] = 1e9;
         h_belong[i] = -1;
     }
 
@@ -304,7 +304,7 @@ __global__ void initialize(
         {
             for (int i = 0; i < 5; i++)
             {
-                d_closest_dis[t * 5 + i] = 2;
+                d_closest_dis[t * 5 + i] = 1e9;
                 d_closest_id[t * 5 + i] = -1;
             }
             nxt[t] = -1;
@@ -365,7 +365,7 @@ __global__ void calculateBranchLength(
     for (int idx=idx_; idx<lim; idx+=bs*gs){
         if(idx>=lim) return;
         if(idx>=num*4-4||belong[idx]<e[idx]){
-            thrust::tuple <int,double,double> minTuple(0,0,2);
+            thrust::tuple <int,double,double> minTuple(-1,0,1e9);
             minPos[idx]=minTuple;
             continue;
         }
@@ -383,7 +383,7 @@ __global__ void calculateBranchLength(
         /* modified for fixed topology */
         while(otheid!=-1 && e[otheid]!=x) otheid=nxt[otheid];
         if(otheid==-1){
-            thrust::tuple <int,double,double> minTuple(0,0,2);
+            thrust::tuple <int,double,double> minTuple(-1,0,1e9);
             minPos[idx]=minTuple;
             continue;
         }
@@ -758,8 +758,11 @@ void MashPlacement::KPlacementDeviceArrays::printTree(std::vector <std::string> 
         UnrootedNode* node = nodePair.second;
         for (auto &edge : node->neighbors) {
             int edge_id = edge.edge_id;
-            assert(edge_id >= 0 && edge_id < numSequences * 8 && "Edge ID out of bounds");
-            edge.length = h_len[edge_id];
+            assert(edge_id >= 0 && edge_id < static_cast<int>(edgeIdsMappingToNewTreeEdges.size()) && "Edge ID out of bounds");
+            int mapped_id = edgeIdsMappingToNewTreeEdges[edge_id];
+            if (mapped_id >= 0 && mapped_id < numSequences * 8) {
+                edge.length = h_len[mapped_id];
+            }
         }
     }
 
@@ -767,6 +770,7 @@ void MashPlacement::KPlacementDeviceArrays::printTree(std::vector <std::string> 
         t->collapseZeroLengthInternalEdges();
     }
     output_ << t->toNewick() << std::endl;
+    delete[] h_len;
     return;
 
 }
@@ -992,7 +996,8 @@ void MashPlacement::KPlacementDeviceArrays::addQuery(
     Param &params,
     const MashDeviceArrays &mashDeviceArrays,
     MatrixReader &matrixReader,
-    const MSADeviceArrays &msaDeviceArrays)
+    const MSADeviceArrays &msaDeviceArrays,
+    bool resetBackboneIdx)
 {
 
     int *d_id;
@@ -1017,7 +1022,9 @@ void MashPlacement::KPlacementDeviceArrays::addQuery(
         exit(1);
     }
     int threadNum = 256, blockNum = (numSequences * 4 - 4 + threadNum - 1) / threadNum;
-    idx += 4 * this->backboneSize - 4; // Adjust idx to account for the backbone tree size
+    if (resetBackboneIdx) {
+        idx += 4 * this->backboneSize - 4; // Adjust idx to account for the backbone tree size
+    }
 
     thrust::device_vector<thrust::tuple<int, double, double>> minPos(numSequences * 4 - 4);
     std::chrono::nanoseconds disTime(0), treeTime(0);
@@ -1367,9 +1374,8 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
 ){
 
     std::unordered_map<int, int> bidirEdgeMap;
-    std::unordered_map<int, std::vector<int>> edgeMapNewToOld;
+    std::unordered_map<int, std::pair<UnrootedNode*, UnrootedNode*>> edgeToUnrooted;
     std::unordered_map<int, bool> visistedEdges;
-    std::unordered_map<int, bool> visistedNodes;
 
     
     int * d_id;
@@ -1453,28 +1459,32 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
     cudaDeviceSynchronize();
     idx += 4;
 
-    /* edges 0 and 2 are same edge in different directions */
+    /* edges 0 and 2 are same edge in different directions (0 -> root, root -> 0) */
+    UnrootedNode* rootNode = t->getNode(t->getRoot());
+    UnrootedNode* node0 = t->getNode(names[0]);
+    UnrootedNode* node1 = t->getNode(names[1]);
     std::vector<UnrootedEdge> edges = t->edgesBetween(names[0], t->getRoot());
-    edgeMapNewToOld[0]=std::vector<int>();
-    for(auto &e: edges){
-        visistedEdges[e.edge_id]=true;
-        edgeMapOldToNew[e.edge_id]=0;
-        edgeMapNewToOld[0].push_back(e.edge_id);
+    for (auto &e : edges) {
+        visistedEdges[e.edge_id] = true;
+        edgeMapOldToNew[e.edge_id] = 0;
     }
     edges = t->edgesBetween(names[1], t->getRoot());
-    edgeMapNewToOld[1]=std::vector<int>();
-    for(auto &e: edges){
-        visistedEdges[e.edge_id]=true;
-        edgeMapOldToNew[e.edge_id]=1;
-        edgeMapNewToOld[1].push_back(e.edge_id);
+    for (auto &e : edges) {
+        visistedEdges[e.edge_id] = true;
+        edgeMapOldToNew[e.edge_id] = 1;
     }
-    
+
+    edgeToUnrooted[0] = {node0, rootNode};
+    edgeToUnrooted[2] = {rootNode, node0};
+    edgeToUnrooted[1] = {node1, rootNode};
+    edgeToUnrooted[3] = {rootNode, node1};
+
     /* edges 0 and 2 are same edge in different directions (based on buildInitialTree) */
-    bidirEdgeMap[0]=2;
-    bidirEdgeMap[2]=0;
+    bidirEdgeMap[0] = 2;
+    bidirEdgeMap[2] = 0;
     /* edges 1 and 3 are same edge in different directions (based on buildInitialTree) */
-    bidirEdgeMap[1]=3;
-    bidirEdgeMap[3]=1;
+    bidirEdgeMap[1] = 3;
+    bidirEdgeMap[3] = 1;
 
     // std::cout << "bidirEdgeMap: " << std::endl;
     // for(auto &e: bidirEdgeMap){
@@ -1514,100 +1524,40 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
  
     thrust::device_vector <thrust::tuple<int,double,double>> minPos(numSequences*4-4);
 
-    for(int i=bd;i<numSequences;i++){
-        std::string queryName = names[i];
-        std::vector<UnrootedEdge> edges = t->edgesBetween(names[i], names[i-1]);
+    int targetSize = (this->backboneSize > 0) ? this->backboneSize : numSequences;
+    for (int i = bd; i < targetSize; i++) {
+        std::vector<UnrootedEdge> edges = t->edgesBetween(names[i], names[i - 1]);
 
         int oldedgeIdToAttach = -1;
-        int newedgeIdToAttach = -1;
-        for (auto &e: edges){
-            if (visistedEdges.find(e.edge_id) != visistedEdges.end() && visistedEdges[e.edge_id]) {
-                oldedgeIdToAttach = e.edge_id;
+        UnrootedNode* attachNode = nullptr;
+        size_t firstVisitedIdx = 0;
+        for (size_t k = 0; k < edges.size(); k++) {
+            if (visistedEdges.find(edges[k].edge_id) != visistedEdges.end() && visistedEdges[edges[k].edge_id]) {
+                oldedgeIdToAttach = edges[k].edge_id;
+                attachNode = edges[k].from;
+                firstVisitedIdx = k;
                 break;
             }
         }
-        if(oldedgeIdToAttach == -1){
+        if (oldedgeIdToAttach == -1 || attachNode == nullptr) {
             std::cerr << "Error: Edge not found" << std::endl;
             exit(1);
         }
-        // std::cout << "oldedgeIdToAttach: " << oldedgeIdToAttach << std::endl;
 
-        /* update edgeMapNewToOld */
-        int bidirNewedgeIdToAttach=-1;
         assert(edgeMapOldToNew[oldedgeIdToAttach] != -1 && "Edge not found in edgeMapOldToNew");
-        newedgeIdToAttach=edgeMapOldToNew[oldedgeIdToAttach];
-        if (edgeMapNewToOld.find(newedgeIdToAttach) == edgeMapNewToOld.end()){
-            newedgeIdToAttach = bidirEdgeMap[newedgeIdToAttach];
-        }
-        bidirNewedgeIdToAttach = bidirEdgeMap[newedgeIdToAttach];
-        
-        edgeMapNewToOld[bidirNewedgeIdToAttach]=std::vector<int>();
-        // std::cout << "moving edges: ";
-        for (auto &e: edges){
-            if (visistedEdges[e.edge_id] && edgeMapOldToNew[e.edge_id] == newedgeIdToAttach) {
-                // std::cout << e.edge_id << " ";
-                edgeMapNewToOld[bidirNewedgeIdToAttach].push_back(e.edge_id);
-                // Remove e.edge_id from edgeMapNewToOld[newedgeIdToAttach] vector
-                auto& vec = edgeMapNewToOld[newedgeIdToAttach];
-                vec.erase(std::remove(vec.begin(), vec.end(), e.edge_id), vec.end());
-                edgeMapOldToNew[e.edge_id]=bidirNewedgeIdToAttach;
-            }
-        }
-        // std::cout << std::endl;
+        int candA = edgeMapOldToNew[oldedgeIdToAttach];
+        int candB = bidirEdgeMap[candA];
 
-        /* update bidirEdgeMap */
-        bidirEdgeMap[newedgeIdToAttach]=idx;
-        bidirEdgeMap[idx]=newedgeIdToAttach;
-        bidirEdgeMap[bidirNewedgeIdToAttach]=idx+1;
-        bidirEdgeMap[idx+1]=bidirNewedgeIdToAttach;
-
-        /* add new tip information */
-        edgeMapNewToOld[idx+2]=std::vector<int>();
-        for (auto &e: edges){
-            if (!visistedEdges[e.edge_id]) {
-                edgeMapNewToOld[idx+2].push_back(e.edge_id);
-                edgeMapOldToNew[e.edge_id]=idx+2;
-                visistedEdges[e.edge_id]=true;
-            }
-        }
-        bidirEdgeMap[idx+2]=idx+3;
-        bidirEdgeMap[idx+3]=idx+2;
-
-        // std::cout << "bidirEdgeMap: " << std::endl;
-        // for(auto &e: bidirEdgeMap){
-        //     std::cout << "edge " << e.first << " -> " << e.second << std::endl;
-        // }
-
-        // std::cout << "edgeMapNewToOld: " << std::endl;
-        // for(auto &e: edgeMapNewToOld){
-        //     std::cout << "edge " << e.first << " -> ";
-        //     for(auto &f: e.second){
-        //         std::cout << f << " ";
-        //     }
-        //     std::cout << std::endl;
-        // }
-
-        // std::cout << "edgeMapOldToNew: " << std::endl;
-        // for (int i=0;i<edgeMapOldToNew.size();i++){
-        //     std::cout << "edge " << i << " -> " << edgeMapOldToNew[i] << std::endl;
-        // }
-        
-        if(params.in == "r"){
-            mashDeviceArrays.distConstructionOnGpu(
-                params,
-                i,
-                d_dist
-            );
-        } else if(params.in == "m"){
-            msaDeviceArrays.distConstructionOnGpu(
-                params,
-                i,
-                d_dist
-            );
+        if (params.in == "r") {
+            mashDeviceArrays.distConstructionOnGpu(params, i, d_dist);
+        } else if (params.in == "m") {
+            msaDeviceArrays.distConstructionOnGpu(params, i, d_dist);
         }
         cudaDeviceSynchronize();
 
-        calculateBranchLength <<<blockNum,threadNum>>> (
+        int calcThreadNum = 256;
+        int calcBlockNum = (numSequences * 4 - 4 + calcThreadNum - 1) / calcThreadNum;
+        calculateBranchLength <<<calcBlockNum, calcThreadNum>>> (
             i,
             d_head,
             d_nxt,
@@ -1616,29 +1566,57 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
             d_len,
             d_belong,
             thrust::raw_pointer_cast(minPos.data()),
-            numSequences*4-4,
+            numSequences * 4 - 4,
             d_closest_dis,
             d_closest_id,
             numSequences
         );
-        
-        auto iter = thrust::find_if(minPos.begin(), minPos.end(), find_if_tuple_bidir(newedgeIdToAttach));
+
+        auto iter = thrust::find_if(minPos.begin(), minPos.end(), find_if_tuple_bidir(candA));
         if (iter == minPos.end()) {
-            iter = thrust::find_if(minPos.begin(), minPos.end(), find_if_tuple_bidir(bidirNewedgeIdToAttach));
+            iter = thrust::find_if(minPos.begin(), minPos.end(), find_if_tuple_bidir(candB));
         }
         if (iter == minPos.end()) {
             std::cerr << "Error: Edge not found in minPos" << std::endl;
             exit(1);
         }
-        
-        thrust::tuple<int,double,double> smallest=*iter;
-        
-        /*
-        Update Tree (and assign closest nodes to newly added nodes)
-        */
-        int eid=newedgeIdToAttach;
-        double fracLen=thrust::get<1>(smallest),addLen=thrust::get<2>(smallest);
-        // std::cout << "eid: " << eid << " fracLen: " << fracLen << " addLen: " << addLen << std::endl;
+
+        thrust::tuple<int, double, double> smallest = *iter;
+        int eid = thrust::get<0>(smallest);
+        int otherDir = (eid == candA) ? candB : candA;
+        double fracLen = thrust::get<1>(smallest), addLen = thrust::get<2>(smallest);
+
+        // eid is GPU directed edge x -> y; otherDir is y -> x.
+        // Update edgeMapOldToNew and edgeToUnrooted according to exact endpoints in t.
+        UnrootedNode* u_x = edgeToUnrooted[eid].first;
+        UnrootedNode* u_y = edgeToUnrooted[eid].second;
+        UnrootedNode* tipNode = t->getNode(names[i]);
+
+        for (const auto &e : t->edgesBetween(u_x->name, attachNode->name)) {
+            edgeMapOldToNew[e.edge_id] = eid;
+        }
+        for (const auto &e : t->edgesBetween(u_y->name, attachNode->name)) {
+            edgeMapOldToNew[e.edge_id] = otherDir;
+        }
+        for (size_t k = 0; k < firstVisitedIdx; k++) {
+            edgeMapOldToNew[edges[k].edge_id] = idx + 2;
+            visistedEdges[edges[k].edge_id] = true;
+        }
+
+        edgeToUnrooted[eid] = {u_x, attachNode};
+        edgeToUnrooted[idx] = {attachNode, u_x};
+        edgeToUnrooted[otherDir] = {u_y, attachNode};
+        edgeToUnrooted[idx + 1] = {attachNode, u_y};
+        edgeToUnrooted[idx + 2] = {tipNode, attachNode};
+        edgeToUnrooted[idx + 3] = {attachNode, tipNode};
+
+        bidirEdgeMap[eid] = idx;
+        bidirEdgeMap[idx] = eid;
+        bidirEdgeMap[otherDir] = idx + 1;
+        bidirEdgeMap[idx + 1] = otherDir;
+        bidirEdgeMap[idx + 2] = idx + 3;
+        bidirEdgeMap[idx + 3] = idx + 2;
+
         updateTreeStructure <<<1,1>>>(
             d_head,
             d_nxt,
@@ -1655,7 +1633,7 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
             numSequences
         );
         cudaDeviceSynchronize();
-        idx+=4;
+        idx += 4;
         /*
         Update closest nodes
         */
@@ -1672,4 +1650,8 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
             d_dis
         );
     }
+
+    cudaFree(d_id);
+    cudaFree(d_from);
+    cudaFree(d_dis);
 }
