@@ -604,7 +604,9 @@ Tree::Tree(std::string newickString, size_t totalLeaves, bool randomResolvePolyt
         std::seed_seq seq{rd(), rd(), rd(), rd()};
         rng.seed(seq);
     } else {
-        rng.seed(static_cast<std::mt19937::result_type>(polytomyRngSeed));
+        std::seed_seq seq{static_cast<uint32_t>(polytomyRngSeed),
+                          static_cast<uint32_t>(polytomyRngSeed >> 32)};
+        rng.seed(seq);
     }
     postOrderResolvePolytomies(treeRoot, this, rng, randomResolvePolytomies);
     if (treeRoot != nullptr) {
@@ -754,7 +756,10 @@ IUnrootedTree* IUnrootedTree::fromNewick(const std::string& newick, size_t total
 }
 
 UnrootedTree::UnrootedTree(const std::string& newick, size_t totalLeaves) {
-    Tree tmp(newick, totalLeaves);
+    /* Keep polytomies: a random resolution would only be undone by
+       collapseZeroLengthInternalEdges() below, leaving random node names and
+       neighbor order that change the DFS tip order in --add from run to run. */
+    Tree tmp(newick, totalLeaves, /*randomResolvePolytomies=*/false);
     size_t leafId = 0, internalId = tmp.m_numLeaves;
     size_t internalNodeNameCounter = tmp.m_currInternalNode;
     int nextEdgeId = 0;
