@@ -143,7 +143,11 @@ void parseArguments(int argc, char** argv)
         ("no-update-bl", "Skip re-estimating backbone tree branch lengths from MSA before placement with --add")
 
         ("seed", po::value<std::string>(),
-        "Random seed for backbone tip ordering in --add (default: 0)")
+        "Random seed (default: 0, not seeded). A nonzero seed seeds the shuffled input order of "
+        "de novo trees (-i r, -i m), and the random resolution of backbone polytomies in --add -i r "
+        "and --add --no-update-bl; in --add on an MSA it orders the backbone tips randomly instead "
+        "of by DFS. Output then repeats for the same input, options, seed and build, except that "
+        "-m 0 (neighbor-joining on the GPU) branch lengths can differ in the last digit")
 
         ("node-dist",           po::value<std::string>(),
         "find distance between a tip into trees, differ by one placement")
@@ -224,6 +228,13 @@ void readSequences(po::variables_map& vm, std::vector<std::string>& seqs, std::v
 
 
 
+
+/* Generator for the de novo input shuffle: all 64 bits of a nonzero --seed, else the clock. */
+static std::mt19937 shuffleRng(uint64_t seed) {
+    if (seed == 0) return std::mt19937(static_cast<std::mt19937::result_type>(time(NULL)));
+    std::seed_seq seq{static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32)};
+    return std::mt19937(seq);
+}
 
 int main(int argc, char** argv) {
     auto inputStart = std::chrono::high_resolution_clock::now();
@@ -728,7 +739,7 @@ int main(int argc, char** argv) {
         }
 
         /* --no-update-bl or unaligned (-i r) mode: keep original backbone branch lengths. */
-        Tree *t = new Tree(newickTree, namesDump.size());
+        Tree *t = new Tree(newickTree, namesDump.size(), true, seed);
         std::cerr << "Tree loaded successfully with " << t->allNodes.size() << " nodes and root " << t->root->name << ".\n";
         size_t backboneSize = t->m_numLeaves;
         size_t numSequences = seqs.size();
@@ -844,7 +855,7 @@ int main(int argc, char** argv) {
         names.resize(numSequences);
         std::vector<int> ids(numSequences);
         for(int i=0;i<numSequences;i++) ids[i]=i;
-        std::mt19937 rnd(time(NULL));
+        std::mt19937 rnd = shuffleRng(seed);
         std::shuffle(ids.begin(),ids.end(),rnd);
 
         /* 4-bit compress aligned sequences (DNA/AA); optionally restrict to --range. */
@@ -1008,7 +1019,7 @@ int main(int argc, char** argv) {
         names.resize(numSequences);
         std::vector<int> ids(numSequences);
         for(int i=0;i<numSequences;i++) ids[i]=i;
-        std::mt19937 rnd(time(NULL));
+        std::mt19937 rnd = shuffleRng(seed);
         std::shuffle(ids.begin(),ids.end(),rnd);
 
         /* 2-bit compress unaligned DNA/RNA for MASH sketching. */
