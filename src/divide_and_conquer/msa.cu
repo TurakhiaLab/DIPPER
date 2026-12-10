@@ -1,4 +1,5 @@
 #include "../mash_placement.cuh"
+#include "../gtr_distance.hpp"
 
 #include <stdio.h>
 #include <queue>
@@ -118,6 +119,7 @@ void MashPlacement::MSADeviceArraysDC::deallocateDeviceArraysDC(){
 #define DIST_KIMURA2P 4
 #define DIST_TAMURA 5
 #define DIST_JINNEI 6
+#define DIST_GTR 7
 
 
 __device__ void calculateParamsDC(int tarRowId, int curRowId, int seqLen, uint64_t * compressedSeqs, int & useful, int & match){
@@ -936,8 +938,39 @@ __global__ void MSADistConstructionSpecialIDDC(
     else dist[idx]=0.0;
 }
 
+/** GTR (-d 7) kernels: same pair layouts as the kernels above, kept separate
+ *  so the existing distance kernels are unchanged. */
+__global__ void __launch_bounds__(MashPlacement::GTR_THREAD_BLOCK) MSADistConstructionDCGTR(
+    int rowId, const uint64_t * compressedSeqs, double * dist, int seqLen, MashPlacement::GtrParams gtr)
+{
+    MashPlacement::gtrRowThreadBody(rowId, compressedSeqs, dist, seqLen, gtr);
+}
+
+__global__ void __launch_bounds__(MashPlacement::GTR_PAIR_BLOCK) MSADistConstructionRangeDCGTR(
+    int rowId, const uint64_t * targetRows, const uint64_t * queryRows, double * dist, int seqLen, int st, int ed,
+    MashPlacement::GtrParams gtr)
+{
+    MashPlacement::gtrRangeBlockBody(rowId, targetRows, queryRows, dist, seqLen, st, ed, gtr);
+}
+
+__global__ void __launch_bounds__(MashPlacement::GTR_THREAD_BLOCK) MSADistConstructionSpecialIDDCGTR(
+    int rowId, const uint64_t * compressedSeqsBackbone, const uint64_t * compressedSeqsConst, double * dist, int seqLen,
+    int backboneSize, int numToConstruct, const int * d_id, const int * d_leafMap, MashPlacement::GtrParams gtr)
+{
+    MashPlacement::gtrSpecialIdThreadBody(rowId, compressedSeqsBackbone, compressedSeqsConst, dist, seqLen, backboneSize,
+                                          numToConstruct, d_id, d_leafMap, gtr);
+}
+
 void MashPlacement::MSADeviceArraysDC::distRangeConstructionOnGpuDC(Param& params, int rowId, double* d_mashDist, int l, int r, bool clustering) const{
     int threadNum = 1024, blockNum = 1024;
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (r < l) return;
+        MSADistConstructionRangeDCGTR<<<gtrPairGrid(r - l + 1), GTR_PAIR_BLOCK>>>(
+            rowId, d_compressedSeqsBackBone, clustering ? d_compressedSeqsConst : d_compressedSeqsBackBone,
+            d_mashDist, d_seqLen, l, r, params.gtr);
+        return;
+    }
     if (!clustering) {
         MSADistConstructionRangeDC <<<1024, 1024>>>  (
             rowId, 
@@ -966,6 +999,13 @@ void MashPlacement::MSADeviceArraysDC::distRangeConstructionOnGpuDC(Param& param
 
 void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuForBackboneDC(Param& params, int rowId, double* d_mashDist) const{
     int threadNum = 1024, blockNum = 1024;
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (rowId <= 0) return;
+        MSADistConstructionDCGTR<<<(rowId + GTR_THREAD_BLOCK - 1) / GTR_THREAD_BLOCK, GTR_THREAD_BLOCK>>>(
+            rowId, d_compressedSeqsBackBone, d_mashDist, d_seqLen, params.gtr);
+        return;
+    }
     MSADistConstructionDC<<<1024, 1024>>>  (
         rowId, 
         d_compressedSeqsBackBone, 
@@ -978,6 +1018,13 @@ void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuForBackboneDC(Param&
 
 void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuDC(Param& params, int rowId, double* d_mashDist) const{
     int threadNum = 1024, blockNum = 1024;
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (rowId <= 0) return;
+        MSADistConstructionDCGTR<<<(rowId + GTR_THREAD_BLOCK - 1) / GTR_THREAD_BLOCK, GTR_THREAD_BLOCK>>>(
+            rowId, d_compressedSeqsBackBone, d_mashDist, d_seqLen, params.gtr);
+        return;
+    }
     MSADistConstructionDC<<<1024, 1024>>> (
         rowId, 
         d_compressedSeqsBackBone, 
@@ -990,6 +1037,14 @@ void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuDC(Param& params, in
 
 void MashPlacement::MSADeviceArraysDC::distSpecialIDConstructionOnGpuDC(Param& params, int rowId, double* d_mashDist, int numToConstruct, int* d_id, int * d_leafMap) const{
     int threadNum = 1024, blockNum = 1024;
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (numToConstruct <= 0) return;
+        MSADistConstructionSpecialIDDCGTR<<<(numToConstruct + GTR_THREAD_BLOCK - 1) / GTR_THREAD_BLOCK, GTR_THREAD_BLOCK>>>(
+            rowId, d_compressedSeqsBackBone, d_compressedSeqsConst, d_mashDist, d_seqLen, backboneSize,
+            numToConstruct, d_id, d_leafMap, params.gtr);
+        return;
+    }
     // std::cerr << "rowId: " << rowId << ", params.distanceType: " << params.distanceType << ", numToConstruct: " << numToConstruct << std::endl;
     MSADistConstructionSpecialIDDC <<<1024, 1024>>> (
         rowId, 

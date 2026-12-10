@@ -7,6 +7,7 @@
  */
 
 #include "mash_placement.hpp"
+#include "../src/gtr_distance.hpp"
 
 #include <stdio.h>
 #include <queue>
@@ -103,6 +104,7 @@ void MashPlacement::MSADeviceArrays::deallocateDeviceArrays(){
 #define DIST_KIMURA2P 4
 #define DIST_TAMURA 5
 #define DIST_JINNEI 6
+#define DIST_GTR 7
 
 /** Count useful (non-gap) sites and matches between two compressed rows. */
 void calculateParams(int tarRowId, int curRowId, int seqLen, uint64_t * compressedSeqs, int & useful, int & match){
@@ -376,6 +378,18 @@ void MSADistConstruction(
 
 /** Launch MSADistConstruction for row rowId. */
 void MashPlacement::MSADeviceArrays::distConstructionOnGpu(Param& params, int rowId, double* d_mashDist) const{
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (rowId <= 0) return;
+        const long long words = (seqLen + 15) / 16;
+        const uint64_t* rows = d_compressedSeqs;
+        const GtrParams& g = params.gtr;
+        tbb::parallel_for(tbb::blocked_range<int>(0, rowId), [&](const tbb::blocked_range<int>& range) {
+            for (int t = range.begin(); t < range.end(); ++t)
+                d_mashDist[t] = gtrPairDistance(g, rows + t * words, rows + rowId * words, seqLen);
+        });
+        return;
+    }
     MSADistConstruction (
         rowId, 
         d_compressedSeqs, 

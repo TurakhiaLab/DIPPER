@@ -90,7 +90,12 @@ void parseArguments(int argc, char** argv)
         "  3 - Tajima-Nei\n"
         "  4 - K2P\n"
         "  5 - Tamura\n"
-        "  6 - Jinnei")
+        "  6 - Jinnei\n"
+        "  7 - GTR maximum likelihood (aligned DNA; requires --gtr-model)")
+
+        ("gtr-model", po::value<std::string>(),
+        "Fixed GTR model for -d 7, e.g.\n"
+        "  'GTR{AC,AG,AT,CG,CT}+F{A,C,G,T}' (GT = 1)")
 
         ("add,a",
         "Add query to backbone using k-closest placement")
@@ -247,6 +252,20 @@ int main(int argc, char** argv) {
     bool isProtein = false;
     if (vm.count("protein")) isProtein = true;
 
+    /* GTR distance (-d 7): aligned nucleotides with one fixed, user-supplied model. */
+    MashPlacement::GtrParams gtrParams = {};
+    {
+        std::string gtrMessage;
+        const bool hasGtrModel = vm.count("gtr-model") > 0;
+        if (!MashPlacement::configureGtrDistance(distanceType, hasGtrModel,
+                hasGtrModel ? vm["gtr-model"].as<std::string>() : std::string(),
+                isProtein, in, gtrParams, gtrMessage)) {
+            std::cerr << "ERROR: " << gtrMessage << "\n";
+            return 1;
+        }
+        if (!gtrMessage.empty()) std::cerr << gtrMessage << "\n";
+    }
+
     std::string treeFile = "";
     try {treeFile = vm["input-tree"].as<std::string>();}
     catch(std::exception &e){}
@@ -270,6 +289,8 @@ int main(int argc, char** argv) {
 
     MashPlacement::Param params(k, sketchSize, threshold, distanceType, in, out);
     params.isProtein = isProtein;
+    params.gtr = gtrParams;
+    params.gtrReady = (distanceType == DIST_GTR);
 
     if (add) {
         // Load the tree from the file

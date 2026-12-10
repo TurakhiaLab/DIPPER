@@ -64,6 +64,10 @@ void fourBitCompressor(std::string seq, size_t seqLen, uint64_t* compressedSeq, 
                 fourBitVal = isProtein ? 20 : 4;  /* Ambiguous / unknown. */
                 break;
             }
+            /* DNA/RNA nibbles hold 0-15: values 16-19 (S, V, W, Y) would decode
+             * as A/C/G/T and carry into the next site. Every non-ACGTU symbol
+             * is a gap/ambiguity (>= 4) for the nucleotide distances. */
+            if (!isProtein && fourBitVal > 3) fourBitVal = 4;
             compressedSeq[i] |= (fourBitVal << shift);
             shift += isProtein ? 8 : 4;
         }

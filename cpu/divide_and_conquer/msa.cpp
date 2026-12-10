@@ -7,6 +7,7 @@
  */
 
 #include "../mash_placement.hpp"
+#include "../../src/gtr_distance.hpp"
 
 #include <stdio.h>
 #include <queue>
@@ -96,6 +97,7 @@ void MashPlacement::MSADeviceArraysDC::deallocateDeviceArraysDC(){
 #define DIST_KIMURA2P 4
 #define DIST_TAMURA 5
 #define DIST_JINNEI 6
+#define DIST_GTR 7
 
 
 void calculateParamsDC(int tarRowId, int curRowId, int seqLen, uint64_t * compressedSeqs, int & useful, int & match){
@@ -707,6 +709,19 @@ void MSADistConstructionSpecialIDDC(
 
 void MashPlacement::MSADeviceArraysDC::distRangeConstructionOnGpuDC(Param& params, int rowId, double* d_mashDist, int l, int r, bool clustering) const{
     int threadNum = 1024, blockNum = 1024;
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (r < l) return;
+        const long long words = (d_seqLen + 15) / 16;
+        const uint64_t* targetRows = d_compressedSeqsBackBone;
+        const uint64_t* queryRows = clustering ? d_compressedSeqsConst : d_compressedSeqsBackBone;
+        const GtrParams& g = params.gtr;
+        tbb::parallel_for(tbb::blocked_range<int>(l, r + 1), [&](const tbb::blocked_range<int>& range) {
+            for (int idx = range.begin(); idx < range.end(); ++idx)
+                d_mashDist[idx] = gtrPairDistance(g, targetRows + idx * words, queryRows + rowId * words, d_seqLen);
+        });
+        return;
+    }
     if (!clustering) {
         MSADistConstructionRangeDC (
             rowId, 
@@ -735,6 +750,18 @@ void MashPlacement::MSADeviceArraysDC::distRangeConstructionOnGpuDC(Param& param
 
 void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuForBackboneDC(Param& params, int rowId, double* d_mashDist) const{
     int threadNum = 1024, blockNum = 1024;
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (rowId <= 0) return;
+        const long long words = (d_seqLen + 15) / 16;
+        const uint64_t* rows = d_compressedSeqsBackBone;
+        const GtrParams& g = params.gtr;
+        tbb::parallel_for(tbb::blocked_range<int>(0, rowId), [&](const tbb::blocked_range<int>& range) {
+            for (int t = range.begin(); t < range.end(); ++t)
+                d_mashDist[t] = gtrPairDistance(g, rows + t * words, rows + rowId * words, d_seqLen);
+        });
+        return;
+    }
     MSADistConstructionDC (
         rowId, 
         d_compressedSeqsBackBone, 
@@ -747,6 +774,18 @@ void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuForBackboneDC(Param&
 
 void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuDC(Param& params, int rowId, double* d_mashDist) const{
     int threadNum = 1024, blockNum = 1024;
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (rowId <= 0) return;
+        const long long words = (d_seqLen + 15) / 16;
+        const uint64_t* rows = d_compressedSeqsBackBone;
+        const GtrParams& g = params.gtr;
+        tbb::parallel_for(tbb::blocked_range<int>(0, rowId), [&](const tbb::blocked_range<int>& range) {
+            for (int t = range.begin(); t < range.end(); ++t)
+                d_mashDist[t] = gtrPairDistance(g, rows + t * words, rows + rowId * words, d_seqLen);
+        });
+        return;
+    }
     MSADistConstructionDC (
         rowId, 
         d_compressedSeqsBackBone, 
@@ -759,6 +798,21 @@ void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuDC(Param& params, in
 
 void MashPlacement::MSADeviceArraysDC::distSpecialIDConstructionOnGpuDC(Param& params, int rowId, double* d_mashDist, int numToConstruct, int* d_id, int * d_leafMap) const{
     int threadNum = 1024, blockNum = 1024;
+    requireGtrModel(params);
+    if (params.distanceType == DIST_GTR) {
+        if (numToConstruct <= 0) return;
+        const long long words = (d_seqLen + 15) / 16;
+        const GtrParams& g = params.gtr;
+        tbb::parallel_for(tbb::blocked_range<int>(0, numToConstruct), [&](const tbb::blocked_range<int>& range) {
+            for (int i = range.begin(); i < range.end(); ++i) {
+                int slot;
+                const uint64_t* target = gtrSpecialIdTarget(i, d_compressedSeqsBackBone, d_compressedSeqsConst, d_seqLen,
+                                                            (int)backboneSize, d_id, d_leafMap, slot);
+                if (target) d_mashDist[slot] = gtrPairDistance(g, target, d_compressedSeqsConst + rowId * words, d_seqLen);
+            }
+        });
+        return;
+    }
     // std::cerr << "rowId: " << rowId << ", params.distanceType: " << params.distanceType << ", numToConstruct: " << numToConstruct << std::endl;
     MSADistConstructionSpecialIDDC (
         rowId, 

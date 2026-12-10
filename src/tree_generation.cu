@@ -105,7 +105,12 @@ void parseArguments(int argc, char** argv)
         "  3 - Tajima-Nei\n"
         "  4 - K2P\n"
         "  5 - Tamura\n"
-        "  6 - Jinnei")
+        "  6 - Jinnei\n"
+        "  7 - GTR maximum likelihood (aligned DNA; requires --gtr-model)")
+
+        ("gtr-model", po::value<std::string>(),
+        "Fixed GTR model for -d 7, e.g.\n"
+        "  'GTR{AC,AG,AT,CG,CT}+F{A,C,G,T}' (GT = 1)")
 
         ("add,a",
         "Add query to backbone using k-closest placement")
@@ -350,6 +355,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    /* GTR distance (-d 7): aligned nucleotides with one fixed, user-supplied model. */
+    MashPlacement::GtrParams gtrParams = {};
+    {
+        std::string gtrMessage;
+        const bool hasGtrModel = vm.count("gtr-model") > 0;
+        if (!MashPlacement::configureGtrDistance(distanceType, hasGtrModel,
+                hasGtrModel ? vm["gtr-model"].as<std::string>() : std::string(),
+                isProtein, in, gtrParams, gtrMessage)) {
+            std::cerr << "ERROR: " << gtrMessage << "\n";
+            return 1;
+        }
+        if (!gtrMessage.empty()) std::cerr << gtrMessage << "\n";
+    }
+
     uint64_t clusterSize = 0;
     try {clusterSize = std::stoull(vm["max-cluster-size"].as<std::string>());}
     catch(std::exception &e){}
@@ -406,6 +425,8 @@ int main(int argc, char** argv) {
     params.isProtein = isProtein;
     params.useReducedProtein = useReducedProtein;
     params.useMurphy8 = useMurphy8;
+    params.gtr = gtrParams;
+    params.gtrReady = (distanceType == DIST_GTR);
 
     if (in == "r" && isProtein && useReducedProtein && k > 32) {
         std::cerr << "ERROR: Reduced protein mode supports k-mer size up to 32.\n";

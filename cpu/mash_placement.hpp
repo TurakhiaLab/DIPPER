@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <utility>
 #include "../src/tree.hpp"
+#include "../src/gtr_model.hpp"
 
 namespace MashPlacement
 {
@@ -45,6 +46,10 @@ namespace MashPlacement
         bool isProtein = false;
         bool useReducedProtein = false;
         bool useMurphy8 = false;
+        // Fixed GTR model for distanceType == DIST_GTR (-d 7); gtrReady is set
+        // once configureGtrDistance()/buildGtrParams() has filled gtr.
+        GtrParams gtr = {};
+        bool gtrReady = false;
 
         Param(uint64_t t_kmerSize, uint64_t t_sketchSize, uint64_t t_threshold, uint64_t t_distanceType, std::string t_in, std::string t_out, int t_threads)
         {
