@@ -13,9 +13,17 @@
  *
  * Counts use the bin order documented in gtr_model.hpp. The fit maximizes
  *   l(d) = sum_b C_b log J_b(d)
- * with safeguarded Newton steps inside a [0, GTR_MAX_DISTANCE] bracket, and
- * falls back to a log-spaced scan, golden-section refinement and a bracketed
- * Newton polish when l is not decreasing at the bound or Newton fails.
+ * with safeguarded Newton steps inside a [0, GTR_MAX_DISTANCE] bracket: most
+ * iterations run in single precision (FP64 throughput is low on many GPUs),
+ * followed by a double-precision Newton polish, so the result keeps double
+ * accuracy. Decisions near a tie (sign of l' at the bound, interior maximum vs
+ * bound) are confirmed in double. A log-spaced scan, golden-section refinement
+ * and a bracketed Newton polish (all double) handle pairs where l is not
+ * decreasing at the bound or Newton fails.
+ *
+ * GPU kernels process GTR_PAIR_BLOCK pairs per block: groups of
+ * GTR_COUNT_LANES threads count one pair at a time with shuffle reductions,
+ * then every thread fits one pair.
  */
 
 #ifndef DIPPER_GTR_DISTANCE_HPP
@@ -44,12 +52,13 @@ namespace MashPlacement
     constexpr int GTR_NEWTON_MAX_ITER = 100;
     constexpr int GTR_SCAN_POINTS = 48;
     constexpr int GTR_GOLDEN_MAX_ITER = 200;
-    /** Threads per pair in the block-per-pair GTR kernels (power of two).
-     *  Small blocks keep many pairs resident per SM/CU, so one block's
-     *  single-thread fit overlaps other blocks' counting. */
+    /** Threads per block in the GPU GTR kernels; each block fits this many
+     *  pairs per batch, one per thread. */
     constexpr int GTR_PAIR_BLOCK = 128;
-    /** Threads per block for the thread-per-pair GTR kernels. */
-    constexpr int GTR_THREAD_BLOCK = 256;
+    /** Threads that cooperatively count one pair (power of two, <= 32 so a
+     *  group never spans two NVIDIA warps; also divides AMD's 64-wide waves). */
+    constexpr int GTR_COUNT_LANES = 16;
+    static_assert(GTR_PAIR_BLOCK % GTR_COUNT_LANES == 0, "GTR_COUNT_LANES must divide GTR_PAIR_BLOCK");
 
     /** Fit outcome, reported through the optional status argument. */
     enum GtrFitStatus {
@@ -102,44 +111,76 @@ namespace MashPlacement
         for (int w = 0; w < words; ++w) gtrAccumulateWord(rowA[w], rowB[w], gtrLaneMask(w, seqLen), counts);
     }
 
-    struct GtrEval {
-        double logLik, d1, d2;
+    GTR_HD GTR_FORCE_INLINE double gtrExp(double x) { return exp(x); }
+    GTR_HD GTR_FORCE_INLINE float gtrExp(float x) { return expf(x); }
+    GTR_HD GTR_FORCE_INLINE double gtrExpm1(double x) { return expm1(x); }
+    GTR_HD GTR_FORCE_INLINE float gtrExpm1(float x) { return expm1f(x); }
+    GTR_HD GTR_FORCE_INLINE double gtrLog(double x) { return log(x); }
+    GTR_HD GTR_FORCE_INLINE float gtrLog(float x) { return logf(x); }
+
+    /** Model tables in the working precision T. */
+    template <typename T>
+    struct GtrTables {
+        const T* eig;
+        const T (*coef)[GTR_NUM_RATES];
+        const T* stat;
+        const T* zero;
+        T maxRate;
+    };
+    GTR_HD GTR_FORCE_INLINE GtrTables<double> gtrTables(const GtrParams& g, double) {
+        return {g.eigenvalues, g.coefficients, g.stationary, g.atZero, g.maxRate};
+    }
+    GTR_HD GTR_FORCE_INLINE GtrTables<float> gtrTables(const GtrParams& g, float) {
+        return {g.eigenvaluesF, g.coefficientsF, g.stationaryF, g.atZeroF, g.maxRateF};
+    }
+
+    template <typename T>
+    struct GtrEvalT {
+        T logLik, d1, d2;
+        T scale;  // sum_b C_b |J_b'/J_b|: magnitude of the terms summed into d1
         bool finite;
     };
+    typedef GtrEvalT<double> GtrEval;
 
-    /** l(d), l'(d), l''(d) over the nonzero bins of C, sharing the three
-     *  exponentials. C may point to shared memory; it is read, not copied. */
-    GTR_HD inline GtrEval gtrEvaluate(const GtrParams& g, const int* C, double d) {
-        double maxRate = 0.0;
-        for (int m = 0; m < GTR_NUM_RATES; ++m) maxRate = fmax(maxRate, -g.eigenvalues[m]);
+    /** l(d) (only when WITH_LOG), l'(d), l''(d) over the nonzero bins of C in
+     *  precision T, sharing the three exponentials. */
+    template <typename T, bool WITH_LOG>
+    GTR_HD inline GtrEvalT<T> gtrEvaluateT(const GtrParams& g, const int* C, T d) {
+        const GtrTables<T> t = gtrTables(g, T(0));
         // Near zero, J(0) + sum a expm1(lambda d) avoids cancellation in the off-diagonal bins.
-        const bool nearZero = d * maxRate < 1.0;
-        double x[GTR_NUM_RATES];  // expm1(lambda d) near zero, exp(lambda d) otherwise
-        for (int m = 0; m < GTR_NUM_RATES; ++m) x[m] = nearZero ? expm1(g.eigenvalues[m] * d) : exp(g.eigenvalues[m] * d);
-        GtrEval r = {0.0, 0.0, 0.0, true};
+        const bool nearZero = d * t.maxRate < T(1);
+        T x[GTR_NUM_RATES];  // expm1(lambda d) near zero, exp(lambda d) otherwise
+        for (int m = 0; m < GTR_NUM_RATES; ++m) x[m] = nearZero ? gtrExpm1(t.eig[m] * d) : gtrExp(t.eig[m] * d);
+        GtrEvalT<T> r = {T(0), T(0), T(0), T(0), true};
         for (int b = 0; b < GTR_NUM_BINS; ++b) {
             if (C[b] == 0) continue;
-            double J = nearZero ? g.atZero[b] : g.stationary[b];
-            double J1 = 0.0, J2 = 0.0;
+            T J = nearZero ? t.zero[b] : t.stat[b];
+            T J1 = T(0), J2 = T(0);
             for (int m = 0; m < GTR_NUM_RATES; ++m) {
-                const double a = g.coefficients[b][m], lam = g.eigenvalues[m];
-                const double e = nearZero ? 1.0 + x[m] : x[m];
+                const T a = t.coef[b][m], lam = t.eig[m];
+                const T e = nearZero ? T(1) + x[m] : x[m];
                 J += a * x[m];
                 J1 += a * lam * e;
                 J2 += a * lam * lam * e;
             }
-            if (!(J > 0.0) || !isfinite(J)) {
+            if (!(J > T(0)) || !isfinite(J)) {
                 r.finite = false;
                 r.logLik = -INFINITY;
                 return r;
             }
-            const double q = J1 / J, c = (double)C[b];
-            r.logLik += c * log(J);
+            const T q = J1 / J, c = (T)C[b];
+            if (WITH_LOG) r.logLik += c * gtrLog(J);
             r.d1 += c * q;
+            r.scale += c * fabs(q);
             r.d2 += c * (J2 / J - q * q);
         }
         r.finite = isfinite(r.logLik) && isfinite(r.d1) && isfinite(r.d2);
         return r;
+    }
+
+    /** l(d), l'(d), l''(d) in double. */
+    GTR_HD inline GtrEval gtrEvaluate(const GtrParams& g, const int* C, double d) {
+        return gtrEvaluateT<double, true>(g, C, d);
     }
 
     GTR_HD inline double gtrLogLik(const GtrParams& g, const int* C, double d) {
@@ -148,22 +189,39 @@ namespace MashPlacement
     }
 
     /** Safeguarded Newton on l'(d) = 0 inside a bracket with l'(lo) > 0 and
-     *  l'(hi) < 0: Newton steps that leave the bracket become bisections.
-     *  Returns false on a nonfinite evaluation or the iteration limit. */
-    GTR_HD inline bool gtrNewtonBracketed(const GtrParams& g, const int* C, double lo, double hi, double& d) {
-        double lastStep = INFINITY;
-        for (int it = 0; it < GTR_NEWTON_MAX_ITER; ++it) {
-            const GtrEval r = gtrEvaluate(g, C, d);
+     *  l'(hi) < 0, in precision T: Newton steps that leave the bracket become
+     *  bisections. Converged after a Newton step of relative size <= newtonTol
+     *  (quadratic convergence leaves an error of order newtonTol^2) or when the
+     *  bracket shrinks below bracketTol; at the iteration limit, a final step
+     *  <= stallTol is accepted (rounding in l' can stall the last digits).
+     *  Returns false on a nonfinite evaluation or no convergence. */
+    template <typename T>
+    GTR_HD inline bool gtrNewtonT(const GtrParams& g, const int* C, T lo, T hi, T& d,
+                                  T newtonTol, T bracketTol, T stallTol, int maxIter) {
+        T lastStep = INFINITY;
+        for (int it = 0; it < maxIter; ++it) {
+            const GtrEvalT<T> r = gtrEvaluateT<T, false>(g, C, d);
             if (!r.finite) return false;
-            if (r.d1 > 0.0) lo = d; else hi = d;
-            double next = (r.d2 < 0.0) ? d - r.d1 / r.d2 : -1.0;
-            if (!(next > lo && next < hi)) next = 0.5 * (lo + hi);
+            if (r.d1 == T(0)) return true;
+            if (r.d1 > T(0)) lo = d; else hi = d;
+            T next = d;
+            bool newton = false;
+            if (r.d2 < T(0)) {
+                next = d - r.d1 / r.d2;
+                newton = next > lo && next < hi;
+            }
+            if (!newton) next = T(0.5) * (lo + hi);
             lastStep = fabs(next - d);
             d = next;
-            if (lastStep <= 1e-11 * d + 1e-15 || (hi - lo) <= 1e-11 * hi + 1e-15) return true;
+            if (newton && lastStep <= newtonTol * d) return true;
+            if (hi - lo <= bracketTol * hi) return true;
         }
-        // Rounding in l'(d) can stall the last digits; accept a tiny final step.
-        return lastStep <= 1e-8 * d;
+        return lastStep <= stallTol * d;
+    }
+
+    /** Double-precision bracketed Newton (final polish and scan fallback). */
+    GTR_HD inline bool gtrNewtonBracketed(const GtrParams& g, const int* C, double lo, double hi, double& d) {
+        return gtrNewtonT<double>(g, C, lo, hi, d, 1e-6, 1e-11, 1e-8, GTR_NEWTON_MAX_ITER);
     }
 
     GTR_HD inline double gtrScanGridPoint(int k) {
@@ -240,8 +298,12 @@ namespace MashPlacement
         }
 
         // With mismatches, l(d) -> -inf as d -> 0+, so the lower boundary never wins.
-        const GtrEval upper = gtrEvaluate(g, C, GTR_MAX_DISTANCE);
-        if (!upper.finite || upper.d1 >= 0.0) return gtrScanFit(g, C, status);
+        // Sign of l'(GTR_MAX_DISTANCE): trust float only when clearly negative.
+        const GtrEvalT<float> upperF = gtrEvaluateT<float, true>(g, C, (float)GTR_MAX_DISTANCE);
+        if (!(upperF.finite && upperF.d1 < -1e-3f * upperF.scale)) {
+            const GtrEval upper = gtrEvaluate(g, C, GTR_MAX_DISTANCE);
+            if (!upper.finite || upper.d1 >= 0.0) return gtrScanFit(g, C, status);
+        }
 
         // F81-style starting point with the model's base composition.
         const double p = mismatches / total, B = 1.0 - sumPi2;
@@ -249,13 +311,23 @@ namespace MashPlacement
         d = fmin(fmax(d, GTR_MIN_SCAN_DISTANCE), 0.5 * GTR_MAX_DISTANCE);
 
         // l'(0+) = +inf with mismatches and l'(GTR_MAX_DISTANCE) < 0 here.
+        // Float Newton gets close; if it fails, double Newton starts from F81.
+        float df = (float)d;
+        if (gtrNewtonT<float>(g, C, 0.0f, (float)GTR_MAX_DISTANCE, df, 1e-5f, 1e-6f, 1e-4f, GTR_NEWTON_MAX_ITER)) d = df;
         if (!gtrNewtonBracketed(g, C, 0.0, GTR_MAX_DISTANCE, d)) return gtrScanFit(g, C, status);
 
-        const double l = gtrLogLik(g, C, d);
-        if (!(l > -INFINITY)) return gtrScanFit(g, C, status);
-        if (upper.logLik > l) {
-            if (status) *status = GTR_FIT_SATURATED;
-            return GTR_MAX_DISTANCE;
+        // A maximum at the bound beats the interior one only in rare multimodal
+        // cases; float decides when the margin exceeds its rounding error
+        // (relative to sum_b C_b |log J_b| = |l|), otherwise compare in double.
+        const GtrEvalT<float> atD = gtrEvaluateT<float, true>(g, C, (float)d);
+        const bool clearlyInterior = upperF.finite && atD.finite && atD.logLik - upperF.logLik > 1e-4f * fabsf(atD.logLik);
+        if (!clearlyInterior) {
+            const double l = gtrLogLik(g, C, d);
+            if (!(l > -INFINITY)) return gtrScanFit(g, C, status);
+            if (gtrLogLik(g, C, GTR_MAX_DISTANCE) > l) {
+                if (status) *status = GTR_FIT_SATURATED;
+                return GTR_MAX_DISTANCE;
+            }
         }
         if (status) *status = GTR_FIT_OK;
         return d;
@@ -285,81 +357,126 @@ namespace MashPlacement
     }
 
 #ifdef GTR_GPU_COMPILER
-    /** Block-cooperative pair counts; blockDim.x must equal GTR_PAIR_BLOCK.
-     *  Every thread of the block must call this. Returns the totals in shared
-     *  memory, valid for all threads until the block's next call: the totals
-     *  are rewritten only after the next call's first barrier, so thread 0 may
-     *  fit from them while other threads start counting the next pair. A
-     *  shared-memory tree reduction is used (no warp shuffles), so the code is
-     *  identical for 32-wide NVIDIA warps and 32/64-wide AMD wavefronts. */
-    __device__ inline const int* gtrCountPairBlock(const uint64_t* rowA, const uint64_t* rowB, int seqLen) {
-        __shared__ int gtrPartial[GTR_NUM_BINS][GTR_PAIR_BLOCK];
-        __shared__ int gtrTotals[GTR_NUM_BINS];
+    /** Shuffle-down within groups of GTR_COUNT_LANES threads; every thread of
+     *  the (converged) warp/wavefront must call it. */
+    __device__ GTR_FORCE_INLINE int gtrShflDown(int v, int offset) {
+#if defined(__HIP_PLATFORM_AMD__)
+        return __shfl_down(v, offset, GTR_COUNT_LANES);
+#else
+        return __shfl_down_sync(0xffffffffu, v, offset, GTR_COUNT_LANES);
+#endif
+    }
+
+    /**
+     * Batched pair distances; blockDim.x must equal GTR_PAIR_BLOCK. The block
+     * takes GTR_PAIR_BLOCK consecutive pair indices k per batch (grid-stride
+     * over batches). Groups of GTR_COUNT_LANES threads count the pairs of the
+     * batch into shared memory, then thread j fits pair j, so all threads fit
+     * in parallel. pairOf(k, rowA, rowB, slot) gives the two packed rows and
+     * the output index for pair k, or slot = -1 to skip it.
+     */
+    template <typename PairFn>
+    __device__ inline void gtrBatchBody(long long numPairs, int seqLen, const GtrParams& g, double* dist, const PairFn& pairOf) {
+        __shared__ int gtrCounts[GTR_PAIR_BLOCK][GTR_NUM_BINS + 1];  // +1 pad: per-thread rows avoid bank conflicts
+        __shared__ long long gtrSlots[GTR_PAIR_BLOCK];
         const int tx = threadIdx.x;
-        int c[GTR_NUM_BINS];
-        for (int b = 0; b < GTR_NUM_BINS; ++b) c[b] = 0;
+        const int lane = tx % GTR_COUNT_LANES, group = tx / GTR_COUNT_LANES;
         const int words = (seqLen + 15) / 16;
-        for (int w = tx; w < words; w += GTR_PAIR_BLOCK) gtrAccumulateWord(rowA[w], rowB[w], gtrLaneMask(w, seqLen), c);
-        for (int b = 0; b < GTR_NUM_BINS; ++b) gtrPartial[b][tx] = c[b];
-        __syncthreads();
-        for (int stride = GTR_PAIR_BLOCK / 2; stride > 0; stride >>= 1) {
-            if (tx < stride)
-                for (int b = 0; b < GTR_NUM_BINS; ++b) gtrPartial[b][tx] += gtrPartial[b][tx + stride];
+        for (long long base = (long long)blockIdx.x * GTR_PAIR_BLOCK; base < numPairs; base += (long long)gridDim.x * GTR_PAIR_BLOCK) {
+            // Loop bounds are uniform across the block, so every shuffle is converged.
+            for (int j = group; j < GTR_PAIR_BLOCK; j += GTR_PAIR_BLOCK / GTR_COUNT_LANES) {
+                const uint64_t* rowA = nullptr;
+                const uint64_t* rowB = nullptr;
+                long long slot = -1;
+                if (base + j < numPairs) pairOf(base + j, rowA, rowB, slot);
+                int c[GTR_NUM_BINS];
+                for (int b = 0; b < GTR_NUM_BINS; ++b) c[b] = 0;
+                if (slot >= 0)
+                    for (int w = lane; w < words; w += GTR_COUNT_LANES) gtrAccumulateWord(rowA[w], rowB[w], gtrLaneMask(w, seqLen), c);
+                for (int offset = GTR_COUNT_LANES / 2; offset > 0; offset >>= 1)
+                    for (int b = 0; b < GTR_NUM_BINS; ++b) c[b] += gtrShflDown(c[b], offset);
+                if (lane == 0) {
+                    for (int b = 0; b < GTR_NUM_BINS; ++b) gtrCounts[j][b] = c[b];
+                    gtrSlots[j] = slot;
+                }
+            }
+            __syncthreads();
+            const long long slot = gtrSlots[tx];
+            if (slot >= 0) {
+                int C[GTR_NUM_BINS];
+                for (int b = 0; b < GTR_NUM_BINS; ++b) C[b] = gtrCounts[tx][b];
+                dist[slot] = gtrFitDistance(g, C);
+            }
             __syncthreads();
         }
-        if (tx == 0)
-            for (int b = 0; b < GTR_NUM_BINS; ++b) gtrTotals[b] = gtrPartial[b][0];
-        __syncthreads();
-        return gtrTotals;
     }
 
-    /** Grid size for the block-per-pair GTR kernels (grid-stride loops). */
-    inline unsigned gtrPairGrid(long long pairs) {
-        return (unsigned)(pairs < 1 ? 1 : (pairs > 65535 ? 65535 : pairs));
+    /** Grid size for gtrBatchBody over numPairs pairs. */
+    inline unsigned gtrBatchGrid(long long numPairs) {
+        const long long blocks = (numPairs + GTR_PAIR_BLOCK - 1) / GTR_PAIR_BLOCK;
+        return (unsigned)(blocks < 1 ? 1 : (blocks > 65535 ? 65535 : blocks));
     }
 
-    // Kernel bodies shared verbatim by the CUDA and HIP __global__ wrappers.
+    // Pair layouts of the existing kernels; the kernel bodies below are shared
+    // verbatim by the CUDA and HIP __global__ wrappers.
 
-    /** MSADistConstruction layout: dist[t] for target rows t < rowId vs row rowId. */
-    __device__ inline void gtrRowBlockBody(int rowId, const uint64_t* rows, double* dist, int seqLen, const GtrParams& g) {
-        const long long words = (seqLen + 15) / 16;
-        for (int t = blockIdx.x; t < rowId; t += gridDim.x) {
-            const int* counts = gtrCountPairBlock(rows + t * words, rows + rowId * words, seqLen);
-            if (threadIdx.x == 0) dist[t] = gtrFitDistance(g, counts);
+    /** MSADistConstruction / MSADistConstructionDC: dist[k] = d(row k, row rowId), k < rowId. */
+    struct GtrRowPairs {
+        const uint64_t* rows;
+        long long words;
+        int rowId;
+        __device__ void operator()(long long k, const uint64_t*& a, const uint64_t*& b, long long& slot) const {
+            a = rows + k * words;
+            b = rows + rowId * words;
+            slot = k;
         }
-    }
+    };
 
-    /** MSADistConstructionRange*DC layout: dist[idx] for idx in [st, ed]; target
-     *  rows in targetRows, query row rowId in queryRows. */
-    __device__ inline void gtrRangeBlockBody(int rowId, const uint64_t* targetRows, const uint64_t* queryRows, double* dist,
-                                             int seqLen, int st, int ed, const GtrParams& g) {
-        const long long words = (seqLen + 15) / 16;
-        for (int k = blockIdx.x; k <= ed - st; k += gridDim.x) {
-            const long long idx = k + st;
-            const int* counts = gtrCountPairBlock(targetRows + idx * words, queryRows + rowId * words, seqLen);
-            if (threadIdx.x == 0) dist[idx] = gtrFitDistance(g, counts);
+    /** MSADistConstructionRange*DC: dist[st + k] = d(targetRows[st + k], queryRows[rowId]). */
+    struct GtrRangePairs {
+        const uint64_t* targetRows;
+        const uint64_t* queryRows;
+        long long words;
+        int rowId, st;
+        __device__ void operator()(long long k, const uint64_t*& a, const uint64_t*& b, long long& slot) const {
+            slot = k + st;
+            a = targetRows + slot * words;
+            b = queryRows + rowId * words;
         }
+    };
+
+    /** MSADistConstructionSpecialIDDC: entry i per gtrSpecialIdTarget. */
+    struct GtrSpecialIdPairs {
+        const uint64_t* backbone;
+        const uint64_t* constRows;
+        const int* d_id;
+        const int* d_leafMap;
+        long long words;
+        int rowId, seqLen, backboneSize;
+        __device__ void operator()(long long i, const uint64_t*& a, const uint64_t*& b, long long& slot) const {
+            int s;
+            a = gtrSpecialIdTarget((int)i, backbone, constRows, seqLen, backboneSize, d_id, d_leafMap, s);
+            b = constRows + rowId * words;
+            slot = a ? s : -1;
+        }
+    };
+
+    __device__ inline void gtrRowBody(int rowId, const uint64_t* rows, double* dist, int seqLen, const GtrParams& g) {
+        const GtrRowPairs pairs = {rows, (seqLen + 15) / 16, rowId};
+        gtrBatchBody(rowId, seqLen, g, dist, pairs);
     }
 
-    /** MSADistConstructionDC layout, one thread per target row idx < rowId. */
-    __device__ inline void gtrRowThreadBody(int rowId, const uint64_t* rows, double* dist, int seqLen, const GtrParams& g) {
-        const long long idx = threadIdx.x + 1ll * blockDim.x * blockIdx.x;
-        if (idx >= rowId) return;
-        const long long words = (seqLen + 15) / 16;
-        dist[idx] = gtrPairDistance(g, rows + idx * words, rows + rowId * words, seqLen);
+    __device__ inline void gtrRangeBody(int rowId, const uint64_t* targetRows, const uint64_t* queryRows, double* dist,
+                                        int seqLen, int st, int ed, const GtrParams& g) {
+        const GtrRangePairs pairs = {targetRows, queryRows, (seqLen + 15) / 16, rowId, st};
+        gtrBatchBody((long long)ed - st + 1, seqLen, g, dist, pairs);
     }
 
-    /** MSADistConstructionSpecialIDDC layout, one thread per entry. */
-    __device__ inline void gtrSpecialIdThreadBody(int rowId, const uint64_t* backbone, const uint64_t* constRows, double* dist,
-                                                  int seqLen, int backboneSize, int numToConstruct,
-                                                  const int* d_id, const int* d_leafMap, const GtrParams& g) {
-        const long long i = threadIdx.x + 1ll * blockDim.x * blockIdx.x;
-        if (i >= numToConstruct) return;
-        int slot;
-        const uint64_t* target = gtrSpecialIdTarget((int)i, backbone, constRows, seqLen, backboneSize, d_id, d_leafMap, slot);
-        if (!target) return;
-        const long long words = (seqLen + 15) / 16;
-        dist[slot] = gtrPairDistance(g, target, constRows + rowId * words, seqLen);
+    __device__ inline void gtrSpecialIdBody(int rowId, const uint64_t* backbone, const uint64_t* constRows, double* dist,
+                                            int seqLen, int backboneSize, int numToConstruct,
+                                            const int* d_id, const int* d_leafMap, const GtrParams& g) {
+        const GtrSpecialIdPairs pairs = {backbone, constRows, d_id, d_leafMap, (seqLen + 15) / 16, rowId, seqLen, backboneSize};
+        gtrBatchBody(numToConstruct, seqLen, g, dist, pairs);
     }
 #endif
 } // namespace MashPlacement

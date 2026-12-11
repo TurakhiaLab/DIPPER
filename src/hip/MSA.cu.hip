@@ -272,13 +272,13 @@ __global__ void MSADistConstruction(
 }
 
 
-/** GTR (-d 7): one block (GTR_PAIR_BLOCK threads) per target row; the block
- *  reduces the pair counts and thread 0 fits. Separate from
- *  MSADistConstruction so the existing distance kernel is unchanged. */
+/** GTR (-d 7): batches of GTR_PAIR_BLOCK target rows per block (see
+ *  gtrBatchBody). Separate from MSADistConstruction so the existing distance
+ *  kernel is unchanged. */
 __global__ void __launch_bounds__(MashPlacement::GTR_PAIR_BLOCK) MSADistConstructionGTR(
     int rowId, const uint64_t * compressedSeqs, double * dist, int seqLen, MashPlacement::GtrParams gtr)
 {
-    MashPlacement::gtrRowBlockBody(rowId, compressedSeqs, dist, seqLen, gtr);
+    MashPlacement::gtrRowBody(rowId, compressedSeqs, dist, seqLen, gtr);
 }
 
 void MashPlacement::MSADeviceArrays::distConstructionOnGpu(Param& params, int rowId, double* d_mashDist) const{
@@ -286,7 +286,7 @@ void MashPlacement::MSADeviceArrays::distConstructionOnGpu(Param& params, int ro
     requireGtrModel(params);
     if (params.distanceType == DIST_GTR) {
         if (rowId <= 0) return;
-        MSADistConstructionGTR<<<gtrPairGrid(rowId), GTR_PAIR_BLOCK>>>(rowId, d_compressedSeqs, d_mashDist, seqLen, params.gtr);
+        MSADistConstructionGTR<<<gtrBatchGrid(rowId), GTR_PAIR_BLOCK>>>(rowId, d_compressedSeqs, d_mashDist, seqLen, params.gtr);
         return;
     }
     // printf("rowId: %d params.distanceType %d \n", rowId, params.distanceType);

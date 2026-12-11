@@ -45,6 +45,13 @@ namespace MashPlacement
         double coefficients[GTR_NUM_BINS][GTR_NUM_RATES]; // sqrt(pi_i pi_j) V_im V_jm
         double stationary[GTR_NUM_BINS];                  // pi_i pi_j
         double atZero[GTR_NUM_BINS];                      // J_ij(0): pi_i on the diagonal, 0 otherwise
+        double maxRate;                                   // max_m -eigenvalues[m]
+        // Single-precision copies for the float Newton stage of the fit.
+        float eigenvaluesF[GTR_NUM_RATES];
+        float coefficientsF[GTR_NUM_BINS][GTR_NUM_RATES];
+        float stationaryF[GTR_NUM_BINS];
+        float atZeroF[GTR_NUM_BINS];
+        float maxRateF;
     };
 
     /** Model as supplied by the user, after validation and frequency normalization. */
@@ -291,6 +298,17 @@ namespace MashPlacement
                 error = "GTR transition coefficients are inconsistent at d = 0";
                 return false;
             }
+        }
+        out.maxRate = 0.0;
+        for (int m = 0; m < GTR_NUM_RATES; ++m) {
+            out.maxRate = std::fmax(out.maxRate, -out.eigenvalues[m]);
+            out.eigenvaluesF[m] = (float)out.eigenvalues[m];
+        }
+        out.maxRateF = (float)out.maxRate;
+        for (int b = 0; b < GTR_NUM_BINS; ++b) {
+            out.stationaryF[b] = (float)out.stationary[b];
+            out.atZeroF[b] = (float)out.atZero[b];
+            for (int m = 0; m < GTR_NUM_RATES; ++m) out.coefficientsF[b][m] = (float)out.coefficients[b][m];
         }
         return true;
     }
