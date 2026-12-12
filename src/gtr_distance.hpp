@@ -25,6 +25,14 @@
  * GPU kernels process GTR_PAIR_BLOCK pairs per block: groups of
  * GTR_COUNT_LANES threads count one pair at a time with shuffle reductions,
  * then every thread fits one pair.
+ *
+ * On the GPU the model lives in __constant__ memory (c_gtrParams, one copy per
+ * translation unit): host code calls gtrUploadParams() before launching a GTR
+ * kernel, and device code reads every model table from c_gtrParams through
+ * gtrTables(), ignoring the GtrParams argument (which host code uses). A
+ * by-value kernel parameter would be copied into per-thread local memory as
+ * soon as the fit takes its address, and every thread reads the same entry at
+ * the same time, which the constant cache serves as one broadcast.
  */
 
 #ifndef DIPPER_GTR_DISTANCE_HPP
@@ -32,15 +40,23 @@
 
 #include <stdint.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "gtr_model.hpp"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define GTR_GPU_COMPILER 1
 #define GTR_HD __host__ __device__
 #define GTR_FORCE_INLINE __forceinline__
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
 #else
 #define GTR_HD
 #define GTR_FORCE_INLINE inline
+#endif
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#define GTR_DEVICE_PASS 1
 #endif
 
 namespace MashPlacement
@@ -56,6 +72,10 @@ namespace MashPlacement
     /** Threads per block in the GPU GTR kernels; each block fits this many
      *  pairs per batch, one per thread. */
     constexpr int GTR_PAIR_BLOCK = 128;
+    /** Pairs per batched row launch (MSADeviceArrays::distConstructionOnGpu):
+     *  the row cache holds this many doubles (64 MiB), and a launch of this
+     *  size fills any current GPU many times over. */
+    constexpr long long GTR_ROW_BATCH_PAIRS = 1ll << 23;
     /** Threads that cooperatively count one pair (power of two, <= 32 so a
      *  group never spans two NVIDIA warps; also divides AMD's 64-wide waves). */
     constexpr int GTR_COUNT_LANES = 16;
@@ -112,6 +132,36 @@ namespace MashPlacement
         for (int w = 0; w < words; ++w) gtrAccumulateWord(rowA[w], rowB[w], gtrLaneMask(w, seqLen), counts);
     }
 
+#ifdef GTR_GPU_COMPILER
+    /** Device copy of the model (internal linkage: one per translation unit,
+     *  filled by that unit's gtrUploadParams). */
+    static __constant__ GtrParams c_gtrParams;
+
+    /** Copy the model to this translation unit's c_gtrParams unless it holds
+     *  it already. Call before launching a GTR kernel from this unit; the copy
+     *  is ordered on the default stream after earlier work. */
+    static inline void gtrUploadParams(const GtrParams& g) {
+        static GtrParams uploaded;
+        static bool valid = false;
+        if (valid && gtrSameModel(uploaded, g)) return;
+#if defined(__HIPCC__)
+        const hipError_t err = hipMemcpyToSymbol(HIP_SYMBOL(c_gtrParams), &g, sizeof g);
+        const bool ok = err == hipSuccess;
+        const char* msg = ok ? "" : hipGetErrorString(err);
+#else
+        const cudaError_t err = cudaMemcpyToSymbol(c_gtrParams, &g, sizeof g);
+        const bool ok = err == cudaSuccess;
+        const char* msg = ok ? "" : cudaGetErrorString(err);
+#endif
+        if (!ok) {
+            fprintf(stderr, "Gpu_ERROR: copying the GTR model to constant memory failed: %s\n", msg);
+            exit(1);
+        }
+        uploaded = g;
+        valid = true;
+    }
+#endif
+
     GTR_HD GTR_FORCE_INLINE double gtrExp(double x) { return exp(x); }
     GTR_HD GTR_FORCE_INLINE float gtrExp(float x) { return expf(x); }
     GTR_HD GTR_FORCE_INLINE double gtrExpm1(double x) { return expm1(x); }
@@ -124,17 +174,55 @@ namespace MashPlacement
     struct GtrTables {
         const T* eig;
         const T (*coef)[GTR_NUM_RATES];
+        const T* stat;
         const T* limit;
         const T* zero;
         const T* catWeight;
         const T* catRate;
         T maxRate;
+        int nCat;
     };
-    GTR_HD GTR_FORCE_INLINE GtrTables<double> gtrTables(const GtrParams& g, double) {
-        return {g.eigenvalues, g.coefficients, g.limit, g.atZero, g.catWeight, g.catRate, g.maxRate};
+    /** The model's tables: g on the host, c_gtrParams on the device (see the
+     *  file comment). Forced inline, so device loads stay in constant space. */
+    GTR_HD GTR_FORCE_INLINE GtrTables<double> gtrTables(const GtrParams& gArg, double) {
+#ifdef GTR_DEVICE_PASS
+        (void)gArg;
+        const GtrParams& g = c_gtrParams;
+#else
+        const GtrParams& g = gArg;
+#endif
+        return {g.eigenvalues, g.coefficients, g.stationary, g.limit, g.atZero, g.catWeight, g.catRate, g.maxRate, g.nCat};
     }
-    GTR_HD GTR_FORCE_INLINE GtrTables<float> gtrTables(const GtrParams& g, float) {
-        return {g.eigenvaluesF, g.coefficientsF, g.limitF, g.atZeroF, g.catWeightF, g.catRateF, g.maxRateF};
+    GTR_HD GTR_FORCE_INLINE GtrTables<float> gtrTables(const GtrParams& gArg, float) {
+#ifdef GTR_DEVICE_PASS
+        (void)gArg;
+        const GtrParams& g = c_gtrParams;
+#else
+        const GtrParams& g = gArg;
+#endif
+        return {g.eigenvaluesF, g.coefficientsF, g.stationaryF, g.limitF, g.atZeroF, g.catWeightF, g.catRateF, g.maxRateF, g.nCat};
+    }
+
+    /** Per eigenvalue m, sums over site-rate categories k of w_k f(lambda_m rho_k d)
+     *  and its first two d-derivatives, with f = expm1 near zero and exp
+     *  otherwise. NCAT > 0 fixes the category count at compile time (fully
+     *  unrolled); NCAT = 0 loops over t.nCat. */
+    template <typename T, int NCAT>
+    GTR_HD GTR_FORCE_INLINE void gtrCategorySums(const GtrTables<T>& t, T d, bool nearZero,
+                                                 T x[GTR_NUM_RATES], T x1[GTR_NUM_RATES], T x2[GTR_NUM_RATES]) {
+        const int nCat = NCAT > 0 ? NCAT : t.nCat;
+        for (int m = 0; m < GTR_NUM_RATES; ++m) {
+            T s0 = T(0), s1 = T(0), s2 = T(0);
+            for (int k = 0; k < nCat; ++k) {
+                const T lr = t.eig[m] * t.catRate[k], w = t.catWeight[k];
+                const T v = nearZero ? gtrExpm1(lr * d) : gtrExp(lr * d);
+                const T we = w * (nearZero ? T(1) + v : v);
+                s0 += w * v;
+                s1 += lr * we;
+                s2 += lr * lr * we;
+            }
+            x[m] = s0; x1[m] = s1; x2[m] = s2;
+        }
     }
 
     template <typename T>
@@ -153,21 +241,12 @@ namespace MashPlacement
         const GtrTables<T> t = gtrTables(g, T(0));
         // Near zero, J(0) + sum a w expm1(lambda rho d) avoids cancellation in the off-diagonal bins.
         const bool nearZero = d * t.maxRate < T(1);
-        // Per eigenvalue m, sums over categories k of w_k f(lambda_m rho_k d) and its first two
-        // d-derivatives, with f = expm1 near zero and exp otherwise.
         T x[GTR_NUM_RATES], x1[GTR_NUM_RATES], x2[GTR_NUM_RATES];
-        for (int m = 0; m < GTR_NUM_RATES; ++m) {
-            T s0 = T(0), s1 = T(0), s2 = T(0);
-            for (int k = 0; k < g.nCat; ++k) {
-                const T lr = t.eig[m] * t.catRate[k], w = t.catWeight[k];
-                const T v = nearZero ? gtrExpm1(lr * d) : gtrExp(lr * d);
-                const T we = w * (nearZero ? T(1) + v : v);
-                s0 += w * v;
-                s1 += lr * we;
-                s2 += lr * lr * we;
-            }
-            x[m] = s0; x1[m] = s1; x2[m] = s2;
-        }
+        // Plain GTR and +G4 (the common cases) get fully unrolled bodies; the
+        // branch is uniform across a warp since every thread uses one model.
+        if (t.nCat == 1) gtrCategorySums<T, 1>(t, d, nearZero, x, x1, x2);
+        else if (t.nCat == 4) gtrCategorySums<T, 4>(t, d, nearZero, x, x1, x2);
+        else gtrCategorySums<T, 0>(t, d, nearZero, x, x1, x2);
         GtrEvalT<T> r = {T(0), T(0), T(0), T(0), true};
         for (int b = 0; b < GTR_NUM_BINS; ++b) {
             if (C[b] == 0) continue;
@@ -298,11 +377,12 @@ namespace MashPlacement
 
     /** Maximum-likelihood pairwise distance from the 10 unordered bin counts. */
     GTR_HD inline double gtrFitDistance(const GtrParams& g, const int* C, int* status = nullptr) {
+        const GtrTables<double> t = gtrTables(g, 0.0);
         double total = 0.0, mismatches = 0.0, sumPi2 = 0.0;
         for (int b = 0; b < GTR_NUM_BINS; ++b) {
             total += C[b];
             if (b >= 4) mismatches += C[b];
-            else sumPi2 += g.stationary[b];
+            else sumPi2 += t.stat[b];
         }
         if (total == 0.0) {
             if (status) *status = GTR_FIT_NO_SITES;
@@ -347,6 +427,27 @@ namespace MashPlacement
         }
         if (status) *status = GTR_FIT_OK;
         return d;
+    }
+
+    /** Batched rows: rows firstRow, firstRow+1, ... are stored back to back,
+     *  row r holding its r distances d(row j, row r) for j < r. Offset of local
+     *  row t (row firstRow + t) in that layout. */
+    GTR_HD GTR_FORCE_INLINE long long gtrRowsOffset(long long t, long long firstRow) {
+        return t * firstRow + t * (t - 1) / 2;
+    }
+
+    /** Inverse of gtrRowsOffset: the local row t and column j of entry k of the
+     *  batched layout (firstRow >= 1). Float estimate of the root of
+     *  t^2 + (2 firstRow - 1) t - 2k = 0 in a cancellation-free form, then
+     *  exact integer correction, so no FP64 is needed on the GPU. */
+    GTR_HD GTR_FORCE_INLINE void gtrRowsLocate(long long k, long long firstRow, long long& t, long long& j) {
+        const float f = (float)(2 * firstRow - 1);
+        const float est = 2.0f * (float)k / (f + sqrtf(f * f + 8.0f * (float)k));
+        t = (long long)est;
+        if (t < 0) t = 0;
+        while (t > 0 && gtrRowsOffset(t, firstRow) > k) --t;
+        while (gtrRowsOffset(t + 1, firstRow) <= k) ++t;
+        j = k - gtrRowsOffset(t, firstRow);
     }
 
     /** Distance between packed rows (serial count + fit). */
@@ -448,6 +549,21 @@ namespace MashPlacement
         }
     };
 
+    /** MSADistConstructionGTRRows: rows firstRow .. firstRow+numRows-1 in one
+     *  launch, dist in the gtrRowsOffset layout (dist[k] = d(row j, row firstRow + t)). */
+    struct GtrRowsPairs {
+        const uint64_t* rows;
+        long long words;
+        long long firstRow;
+        __device__ void operator()(long long k, const uint64_t*& a, const uint64_t*& b, long long& slot) const {
+            long long t, j;
+            gtrRowsLocate(k, firstRow, t, j);
+            a = rows + j * words;
+            b = rows + (firstRow + t) * words;
+            slot = k;
+        }
+    };
+
     /** MSADistConstructionRange*DC: dist[st + k] = d(targetRows[st + k], queryRows[rowId]). */
     struct GtrRangePairs {
         const uint64_t* targetRows;
@@ -480,6 +596,12 @@ namespace MashPlacement
     __device__ inline void gtrRowBody(int rowId, const uint64_t* rows, double* dist, int seqLen, const GtrParams& g) {
         const GtrRowPairs pairs = {rows, (seqLen + 15) / 16, rowId};
         gtrBatchBody(rowId, seqLen, g, dist, pairs);
+    }
+
+    /** numRows consecutive rows from firstRow (>= 1) into dist (gtrRowsOffset layout). */
+    __device__ inline void gtrRowsBody(int firstRow, int numRows, const uint64_t* rows, double* dist, int seqLen, const GtrParams& g) {
+        const GtrRowsPairs pairs = {rows, (seqLen + 15) / 16, firstRow};
+        gtrBatchBody(gtrRowsOffset(numRows, firstRow), seqLen, g, dist, pairs);
     }
 
     __device__ inline void gtrRangeBody(int rowId, const uint64_t* targetRows, const uint64_t* queryRows, double* dist,

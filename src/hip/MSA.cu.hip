@@ -20,6 +20,8 @@ void MashPlacement::MSADeviceArrays::allocateDeviceArrays(uint64_t ** h_compress
 
     numSequences = int(num);
     seqLen = h_seqLengths[0];
+    gtrCacheFirst = -1;  // the GTR row cache belongs to the previous alignment
+    gtrCacheRows = 0;
     // Allocate memory
     err = hipMalloc(&d_seqLengths, 1ll*numSequences*sizeof(uint64_t));
     if (err != hipSuccess)
@@ -77,6 +79,11 @@ void MashPlacement::MSADeviceArrays::allocateDeviceArrays(uint64_t ** h_compress
 void MashPlacement::MSADeviceArrays::deallocateDeviceArrays(){
     hipFree(d_compressedSeqs);
     hipFree(d_seqLengths);
+    hipFree(d_gtrRowCache);
+    d_gtrRowCache = nullptr;
+    gtrRowCacheCapacity = 0;
+    gtrCacheFirst = -1;
+    gtrCacheRows = 0;
     // cudaFree(d_hashList);
     // cudaFree(d_mashDist);
 }
@@ -272,13 +279,62 @@ __global__ void MSADistConstruction(
 }
 
 
-/** GTR (-d 7): batches of GTR_PAIR_BLOCK target rows per block (see
- *  gtrBatchBody). Separate from MSADistConstruction so the existing distance
+/** GTR (-d 7): rows firstRow .. firstRow+numRows-1 in one launch, batches of
+ *  GTR_PAIR_BLOCK pairs per block (see gtrBatchBody); the model comes from
+ *  c_gtrParams. Separate from MSADistConstruction so the existing distance
  *  kernel is unchanged. */
-__global__ void __launch_bounds__(MashPlacement::GTR_PAIR_BLOCK) MSADistConstructionGTR(
-    int rowId, const uint64_t * compressedSeqs, double * dist, int seqLen, MashPlacement::GtrParams gtr)
+__global__ void __launch_bounds__(MashPlacement::GTR_PAIR_BLOCK) MSADistConstructionGTRRows(
+    int firstRow, int numRows, const uint64_t * compressedSeqs, double * dist, int seqLen)
 {
-    MashPlacement::gtrRowBody(rowId, compressedSeqs, dist, seqLen, gtr);
+    MashPlacement::gtrRowsBody(firstRow, numRows, compressedSeqs, dist, seqLen, MashPlacement::c_gtrParams);
+}
+
+/** GTR row rowId (>= 1) into d_mashDist[0 .. rowId-1]. Callers ask for rows in
+ *  increasing order (exact NJ, placement), each launch of one row being far
+ *  too small to fill the GPU, so a cache miss computes rowId and the following
+ *  rows, up to GTR_ROW_BATCH_PAIRS pairs, in one launch, and later rows are
+ *  copied out of the cache. Distances depend only on the alignment and the
+ *  model, so precomputing them is safe; a change of model empties the cache. */
+static void gtrCachedRow(const MashPlacement::MSADeviceArrays& msa, const MashPlacement::GtrParams& gtr,
+                         int rowId, double* d_mashDist)
+{
+    using namespace MashPlacement;
+    gtrUploadParams(gtr);
+    const bool sameModel = gtrSameModel(msa.gtrCacheModel, gtr);
+    if (!sameModel || msa.gtrCacheFirst < 1 || rowId < msa.gtrCacheFirst || rowId >= msa.gtrCacheFirst + msa.gtrCacheRows) {
+        int rows = 0;
+        long long pairs = 0;
+        while ((long long)rowId + rows < (long long)msa.numSequences &&
+               (rows == 0 || pairs + rowId + rows <= GTR_ROW_BATCH_PAIRS)) {
+            pairs += rowId + rows;
+            ++rows;
+        }
+        if (pairs > msa.gtrRowCacheCapacity) {
+            hipFree(msa.d_gtrRowCache);
+            msa.d_gtrRowCache = nullptr;
+            msa.gtrRowCacheCapacity = 0;
+            // Room for a full batch, but no more than the run can use.
+            const long long n = (long long)msa.numSequences;
+            const long long allPairs = n * (n - 1) / 2;
+            const long long batch = allPairs < GTR_ROW_BATCH_PAIRS ? allPairs : GTR_ROW_BATCH_PAIRS;
+            const long long capacity = pairs > batch ? pairs : batch;
+            hipError_t err = hipMalloc(&msa.d_gtrRowCache, capacity * sizeof(double));
+            if (err != hipSuccess) {
+                fprintf(stderr, "Gpu_ERROR: hipMalloc failed (GTR row cache, %lld doubles): %s\n",
+                        capacity, hipGetErrorString(err));
+                exit(1);
+            }
+            msa.gtrRowCacheCapacity = capacity;
+        }
+        MSADistConstructionGTRRows<<<gtrBatchGrid(pairs), GTR_PAIR_BLOCK>>>(
+            rowId, rows, msa.d_compressedSeqs, msa.d_gtrRowCache, msa.seqLen);
+        msa.gtrCacheFirst = rowId;
+        msa.gtrCacheRows = rows;
+        msa.gtrCacheModel = gtr;
+    }
+    const long long offset = gtrRowsOffset(rowId - msa.gtrCacheFirst, msa.gtrCacheFirst);
+    hipMemcpyAsync(d_mashDist, msa.d_gtrRowCache + offset, (size_t)rowId * sizeof(double),
+                    hipMemcpyDeviceToDevice, 0);
 }
 
 void MashPlacement::MSADeviceArrays::distConstructionOnGpu(Param& params, int rowId, double* d_mashDist) const{
@@ -286,7 +342,7 @@ void MashPlacement::MSADeviceArrays::distConstructionOnGpu(Param& params, int ro
     requireGtrModel(params);
     if (params.distanceType == DIST_GTR) {
         if (rowId <= 0) return;
-        MSADistConstructionGTR<<<gtrBatchGrid(rowId), GTR_PAIR_BLOCK>>>(rowId, d_compressedSeqs, d_mashDist, seqLen, params.gtr);
+        gtrCachedRow(*this, params.gtr, rowId, d_mashDist);
         return;
     }
     // printf("rowId: %d params.distanceType %d \n", rowId, params.distanceType);

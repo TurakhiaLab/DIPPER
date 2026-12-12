@@ -475,26 +475,26 @@ __global__ void MSADistConstructionSpecialIDDC(
 }
 
 /** GTR (-d 7) kernels: same pair layouts as the kernels above, batched per
- *  gtrBatchBody, kept separate so the existing distance kernels are unchanged. */
+ *  gtrBatchBody, kept separate so the existing distance kernels are unchanged.
+ *  The model comes from c_gtrParams (gtrUploadParams before each launch). */
 __global__ void __launch_bounds__(MashPlacement::GTR_PAIR_BLOCK) MSADistConstructionDCGTR(
-    int rowId, const uint64_t * compressedSeqs, double * dist, int seqLen, MashPlacement::GtrParams gtr)
+    int rowId, const uint64_t * compressedSeqs, double * dist, int seqLen)
 {
-    MashPlacement::gtrRowBody(rowId, compressedSeqs, dist, seqLen, gtr);
+    MashPlacement::gtrRowBody(rowId, compressedSeqs, dist, seqLen, MashPlacement::c_gtrParams);
 }
 
 __global__ void __launch_bounds__(MashPlacement::GTR_PAIR_BLOCK) MSADistConstructionRangeDCGTR(
-    int rowId, const uint64_t * targetRows, const uint64_t * queryRows, double * dist, int seqLen, int st, int ed,
-    MashPlacement::GtrParams gtr)
+    int rowId, const uint64_t * targetRows, const uint64_t * queryRows, double * dist, int seqLen, int st, int ed)
 {
-    MashPlacement::gtrRangeBody(rowId, targetRows, queryRows, dist, seqLen, st, ed, gtr);
+    MashPlacement::gtrRangeBody(rowId, targetRows, queryRows, dist, seqLen, st, ed, MashPlacement::c_gtrParams);
 }
 
 __global__ void __launch_bounds__(MashPlacement::GTR_PAIR_BLOCK) MSADistConstructionSpecialIDDCGTR(
     int rowId, const uint64_t * compressedSeqsBackbone, const uint64_t * compressedSeqsConst, double * dist, int seqLen,
-    int backboneSize, int numToConstruct, const int * d_id, const int * d_leafMap, MashPlacement::GtrParams gtr)
+    int backboneSize, int numToConstruct, const int * d_id, const int * d_leafMap)
 {
     MashPlacement::gtrSpecialIdBody(rowId, compressedSeqsBackbone, compressedSeqsConst, dist, seqLen, backboneSize,
-                                    numToConstruct, d_id, d_leafMap, gtr);
+                                    numToConstruct, d_id, d_leafMap, MashPlacement::c_gtrParams);
 }
 
 void MashPlacement::MSADeviceArraysDC::distRangeConstructionOnGpuDC(Param& params, int rowId, double* d_mashDist, int l, int r, bool clustering) const{
@@ -502,9 +502,10 @@ void MashPlacement::MSADeviceArraysDC::distRangeConstructionOnGpuDC(Param& param
     requireGtrModel(params);
     if (params.distanceType == DIST_GTR) {
         if (r < l) return;
+        gtrUploadParams(params.gtr);
         MSADistConstructionRangeDCGTR<<<gtrBatchGrid(r - l + 1), GTR_PAIR_BLOCK>>>(
             rowId, d_compressedSeqsBackBone, clustering ? d_compressedSeqsConst : d_compressedSeqsBackBone,
-            d_mashDist, d_seqLen, l, r, params.gtr);
+            d_mashDist, d_seqLen, l, r);
         return;
     }
     if (!clustering) {
@@ -538,8 +539,9 @@ void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuForBackboneDC(Param&
     requireGtrModel(params);
     if (params.distanceType == DIST_GTR) {
         if (rowId <= 0) return;
+        gtrUploadParams(params.gtr);
         MSADistConstructionDCGTR<<<gtrBatchGrid(rowId), GTR_PAIR_BLOCK>>>(
-            rowId, d_compressedSeqsBackBone, d_mashDist, d_seqLen, params.gtr);
+            rowId, d_compressedSeqsBackBone, d_mashDist, d_seqLen);
         return;
     }
     MSADistConstructionDC<<<1024, 1024>>>  (
@@ -557,8 +559,9 @@ void MashPlacement::MSADeviceArraysDC::distConstructionOnGpuDC(Param& params, in
     requireGtrModel(params);
     if (params.distanceType == DIST_GTR) {
         if (rowId <= 0) return;
+        gtrUploadParams(params.gtr);
         MSADistConstructionDCGTR<<<gtrBatchGrid(rowId), GTR_PAIR_BLOCK>>>(
-            rowId, d_compressedSeqsBackBone, d_mashDist, d_seqLen, params.gtr);
+            rowId, d_compressedSeqsBackBone, d_mashDist, d_seqLen);
         return;
     }
     MSADistConstructionDC<<<1024, 1024>>> (
@@ -576,9 +579,10 @@ void MashPlacement::MSADeviceArraysDC::distSpecialIDConstructionOnGpuDC(Param& p
     requireGtrModel(params);
     if (params.distanceType == DIST_GTR) {
         if (numToConstruct <= 0) return;
+        gtrUploadParams(params.gtr);
         MSADistConstructionSpecialIDDCGTR<<<gtrBatchGrid(numToConstruct), GTR_PAIR_BLOCK>>>(
             rowId, d_compressedSeqsBackBone, d_compressedSeqsConst, d_mashDist, d_seqLen, backboneSize,
-            numToConstruct, d_id, d_leafMap, params.gtr);
+            numToConstruct, d_id, d_leafMap);
         return;
     }
     // std::cerr << "rowId: " << rowId << ", params.distanceType: " << params.distanceType << ", numToConstruct: " << numToConstruct << std::endl;

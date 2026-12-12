@@ -71,6 +71,25 @@ namespace MashPlacement
         float maxRateF;
     };
 
+    /** True if a and b describe the same model. Compares the fields, not the
+     *  bytes: GtrParams has padding, whose contents a copy need not keep.
+     *  (The float tables are derived from the double ones.) */
+    inline bool gtrSameModel(const GtrParams& a, const GtrParams& b) {
+        auto same = [](const double* x, const double* y, int n) {
+            for (int i = 0; i < n; ++i)
+                if (!(x[i] == y[i])) return false;
+            return true;
+        };
+        return a.nCat == b.nCat && a.maxRate == b.maxRate &&
+               same(a.eigenvalues, b.eigenvalues, GTR_NUM_RATES) &&
+               same(&a.coefficients[0][0], &b.coefficients[0][0], GTR_NUM_BINS * GTR_NUM_RATES) &&
+               same(a.stationary, b.stationary, GTR_NUM_BINS) &&
+               same(a.atZero, b.atZero, GTR_NUM_BINS) &&
+               same(a.limit, b.limit, GTR_NUM_BINS) &&
+               same(a.catWeight, b.catWeight, GTR_MAX_CATS) &&
+               same(a.catRate, b.catRate, GTR_MAX_CATS);
+    }
+
     /** Model as supplied by the user, after validation and frequency normalization. */
     struct GtrModelSpec {
         double rates[6];  // AC, AG, AT, CG, CT, GT (GT = 1)

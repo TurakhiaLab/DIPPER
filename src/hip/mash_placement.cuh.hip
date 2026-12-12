@@ -108,6 +108,15 @@ namespace MashPlacement
         void deallocateDeviceArrays ();
         void distConstructionOnGpu(Param& params, int rowId, double* d_mashDist) const;
 
+        // GTR (-d 7) row cache: one launch computes rows gtrCacheFirst ..
+        // gtrCacheFirst + gtrCacheRows - 1 (gtrRowsOffset layout), and
+        // distConstructionOnGpu copies requested rows out of it.
+        mutable double* d_gtrRowCache = nullptr;
+        mutable long long gtrRowCacheCapacity = 0;   // doubles
+        mutable int gtrCacheFirst = -1;
+        mutable int gtrCacheRows = 0;
+        mutable GtrParams gtrCacheModel = {};
+
     };
     static MSADeviceArrays msaDeviceArrays;
 
