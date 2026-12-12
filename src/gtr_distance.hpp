@@ -1,7 +1,8 @@
 /**
  * gtr_distance.hpp
  *
- * Pairwise maximum-likelihood distances under a fixed GTR model (distance
+ * Pairwise maximum-likelihood distances under a fixed GTR model, optionally
+ * with discrete-gamma rate heterogeneity (+G) and invariant sites (+I) (distance
  * type 7), shared by the CUDA (.cu), HIP (.cu.hip) and CPU (.cpp) builds so
  * all three compute the same counts and run the same fit.
  *
@@ -123,15 +124,17 @@ namespace MashPlacement
     struct GtrTables {
         const T* eig;
         const T (*coef)[GTR_NUM_RATES];
-        const T* stat;
+        const T* limit;
         const T* zero;
+        const T* catWeight;
+        const T* catRate;
         T maxRate;
     };
     GTR_HD GTR_FORCE_INLINE GtrTables<double> gtrTables(const GtrParams& g, double) {
-        return {g.eigenvalues, g.coefficients, g.stationary, g.atZero, g.maxRate};
+        return {g.eigenvalues, g.coefficients, g.limit, g.atZero, g.catWeight, g.catRate, g.maxRate};
     }
     GTR_HD GTR_FORCE_INLINE GtrTables<float> gtrTables(const GtrParams& g, float) {
-        return {g.eigenvaluesF, g.coefficientsF, g.stationaryF, g.atZeroF, g.maxRateF};
+        return {g.eigenvaluesF, g.coefficientsF, g.limitF, g.atZeroF, g.catWeightF, g.catRateF, g.maxRateF};
     }
 
     template <typename T>
@@ -143,25 +146,38 @@ namespace MashPlacement
     typedef GtrEvalT<double> GtrEval;
 
     /** l(d) (only when WITH_LOG), l'(d), l''(d) over the nonzero bins of C in
-     *  precision T, sharing the three exponentials. */
+     *  precision T, sharing the 3 * nCat exponentials. Each eigenvalue term is
+     *  averaged over the site-rate categories (w_k, rho_k) of +G/+I. */
     template <typename T, bool WITH_LOG>
     GTR_HD inline GtrEvalT<T> gtrEvaluateT(const GtrParams& g, const int* C, T d) {
         const GtrTables<T> t = gtrTables(g, T(0));
-        // Near zero, J(0) + sum a expm1(lambda d) avoids cancellation in the off-diagonal bins.
+        // Near zero, J(0) + sum a w expm1(lambda rho d) avoids cancellation in the off-diagonal bins.
         const bool nearZero = d * t.maxRate < T(1);
-        T x[GTR_NUM_RATES];  // expm1(lambda d) near zero, exp(lambda d) otherwise
-        for (int m = 0; m < GTR_NUM_RATES; ++m) x[m] = nearZero ? gtrExpm1(t.eig[m] * d) : gtrExp(t.eig[m] * d);
+        // Per eigenvalue m, sums over categories k of w_k f(lambda_m rho_k d) and its first two
+        // d-derivatives, with f = expm1 near zero and exp otherwise.
+        T x[GTR_NUM_RATES], x1[GTR_NUM_RATES], x2[GTR_NUM_RATES];
+        for (int m = 0; m < GTR_NUM_RATES; ++m) {
+            T s0 = T(0), s1 = T(0), s2 = T(0);
+            for (int k = 0; k < g.nCat; ++k) {
+                const T lr = t.eig[m] * t.catRate[k], w = t.catWeight[k];
+                const T v = nearZero ? gtrExpm1(lr * d) : gtrExp(lr * d);
+                const T we = w * (nearZero ? T(1) + v : v);
+                s0 += w * v;
+                s1 += lr * we;
+                s2 += lr * lr * we;
+            }
+            x[m] = s0; x1[m] = s1; x2[m] = s2;
+        }
         GtrEvalT<T> r = {T(0), T(0), T(0), T(0), true};
         for (int b = 0; b < GTR_NUM_BINS; ++b) {
             if (C[b] == 0) continue;
-            T J = nearZero ? t.zero[b] : t.stat[b];
+            T J = nearZero ? t.zero[b] : t.limit[b];
             T J1 = T(0), J2 = T(0);
             for (int m = 0; m < GTR_NUM_RATES; ++m) {
-                const T a = t.coef[b][m], lam = t.eig[m];
-                const T e = nearZero ? T(1) + x[m] : x[m];
+                const T a = t.coef[b][m];
                 J += a * x[m];
-                J1 += a * lam * e;
-                J2 += a * lam * lam * e;
+                J1 += a * x1[m];
+                J2 += a * x2[m];
             }
             if (!(J > T(0)) || !isfinite(J)) {
                 r.finite = false;

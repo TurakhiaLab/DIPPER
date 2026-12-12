@@ -95,7 +95,9 @@ void parseArguments(int argc, char** argv)
 
         ("gtr-model", po::value<std::string>(),
         "Fixed GTR model for -d 7, e.g.\n"
-        "  'GTR{AC,AG,AT,CG,CT}+F{A,C,G,T}' (GT = 1)")
+        "  'GTR{AC,AG,AT,CG,CT}+F{A,C,G,T}' (GT = 1)\n"
+        "  optionally +G4{alpha} (discrete gamma, mean rates) and +I{p};\n"
+        "  RAxML-NG .bestModel syntax ('/', 6 rates, +FO, +G4m) is accepted")
 
         ("add,a",
         "Add query to backbone using k-closest placement")

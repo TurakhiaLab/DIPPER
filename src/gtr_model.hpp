@@ -13,8 +13,16 @@
  *   0 AA, 1 CC, 2 GG, 3 TT, 4 AC, 5 AG, 6 AT, 7 CG, 8 CT, 9 GT
  * For bin (i,j), the joint probability of observing the unordered pair after
  * distance d is (up to a constant factor 2 for i != j)
- *   J_ij(d) = stationary[b] + sum_m coefficients[b][m] * exp(eigenvalues[m] * d)
- *           = atZero[b]     + sum_m coefficients[b][m] * expm1(eigenvalues[m] * d)
+ *   J_ij(d) = limit[b]  + sum_m coefficients[b][m] * sum_k w_k exp(eigenvalues[m] * rho_k * d)
+ *           = atZero[b] + sum_m coefficients[b][m] * sum_k w_k expm1(eigenvalues[m] * rho_k * d)
+ * Rate heterogeneity enters only through the site-rate mixture (w_k, rho_k):
+ *   - no +G/+I:  one category, w = 1, rho = 1 (plain GTR);
+ *   - +Gn{alpha}: n equiprobable discrete-gamma categories with mean rates
+ *     (Yang 1994), the default of RAxML-NG (G4m) and IQ-TREE (G4);
+ *   - +I{p}: a fraction p of invariant sites, so w_k = (1-p)/n and the
+ *     variable categories are rescaled to rho_k = r_k / (1-p), keeping the mean
+ *     rate at 1 and d in expected substitutions per site. Invariant sites add
+ *     p * atZero[b] to J, which is folded into limit[b] = p*atZero + (1-p)*pi_i pi_j.
  */
 
 #ifndef DIPPER_GTR_MODEL_HPP
@@ -38,6 +46,8 @@ namespace MashPlacement
 {
     constexpr int GTR_NUM_BINS = 10;
     constexpr int GTR_NUM_RATES = 3;
+    /** Maximum number of site-rate categories (+Gn with n <= GTR_MAX_CATS). */
+    constexpr int GTR_MAX_CATS = 16;
 
     /** Precomputed fixed-model terms shared by host setup and GPU fitting. */
     struct GtrParams {
@@ -45,12 +55,19 @@ namespace MashPlacement
         double coefficients[GTR_NUM_BINS][GTR_NUM_RATES]; // sqrt(pi_i pi_j) V_im V_jm
         double stationary[GTR_NUM_BINS];                  // pi_i pi_j
         double atZero[GTR_NUM_BINS];                      // J_ij(0): pi_i on the diagonal, 0 otherwise
-        double maxRate;                                   // max_m -eigenvalues[m]
+        double limit[GTR_NUM_BINS];                       // J_ij(inf): pInv*atZero + (1-pInv)*stationary
+        double catWeight[GTR_MAX_CATS];                   // w_k: (1-pInv)/nCat
+        double catRate[GTR_MAX_CATS];                     // rho_k: gamma category rate / (1-pInv)
+        int nCat;                                         // site-rate categories (1 = no +G)
+        double maxRate;                                   // max_m -eigenvalues[m] * max_k rho_k
         // Single-precision copies for the float Newton stage of the fit.
         float eigenvaluesF[GTR_NUM_RATES];
         float coefficientsF[GTR_NUM_BINS][GTR_NUM_RATES];
         float stationaryF[GTR_NUM_BINS];
         float atZeroF[GTR_NUM_BINS];
+        float limitF[GTR_NUM_BINS];
+        float catWeightF[GTR_MAX_CATS];
+        float catRateF[GTR_MAX_CATS];
         float maxRateF;
     };
 
@@ -58,6 +75,9 @@ namespace MashPlacement
     struct GtrModelSpec {
         double rates[6];  // AC, AG, AT, CG, CT, GT (GT = 1)
         double freqs[4];  // A, C, G, T (normalized)
+        int gammaCats = 0;    // 0 = no +G; otherwise number of discrete-gamma categories
+        double alpha = 0.0;   // gamma shape (when gammaCats > 0)
+        double pInv = 0.0;    // proportion of invariant sites (+I)
     };
 
     namespace gtr_detail
@@ -85,7 +105,7 @@ namespace MashPlacement
             while (true) {
                 skipSpace(s, pos);
                 size_t end = pos;
-                while (end < s.size() && s[end] != ',' && s[end] != '}') ++end;
+                while (end < s.size() && s[end] != ',' && s[end] != '/' && s[end] != '}') ++end;
                 if (end >= s.size()) {
                     error = std::string("missing '}' in ") + label + "{...}";
                     return false;
@@ -150,14 +170,95 @@ namespace MashPlacement
             }
             for (int i = 0; i < 4; ++i) w[i] = A[i][i];
         }
+
+        /** Regularized lower incomplete gamma P(a, x) (series for x < a+1,
+         *  Lentz continued fraction for Q otherwise). */
+        inline double regLowerGamma(double a, double x) {
+            if (!(x > 0.0)) return 0.0;
+            const double lnPre = a * std::log(x) - x - std::lgamma(a);
+            if (x < a + 1.0) {
+                double ap = a, del = 1.0 / a, sum = del;
+                for (int n = 0; n < 100000; ++n) {
+                    ap += 1.0;
+                    del *= x / ap;
+                    sum += del;
+                    if (std::fabs(del) < std::fabs(sum) * 1e-16) break;
+                }
+                return std::fmin(1.0, sum * std::exp(lnPre));
+            }
+            const double tiny = 1e-300;
+            double b = x + 1.0 - a, c = 1.0 / tiny, d = 1.0 / b, h = d;
+            for (int i = 1; i < 100000; ++i) {
+                const double an = -i * (i - a);
+                b += 2.0;
+                d = an * d + b; if (std::fabs(d) < tiny) d = tiny;
+                c = b + an / c; if (std::fabs(c) < tiny) c = tiny;
+                d = 1.0 / d;
+                const double del = d * c;
+                h *= del;
+                if (std::fabs(del - 1.0) < 1e-16) break;
+            }
+            return std::fmax(0.0, 1.0 - std::exp(lnPre) * h);
+        }
+
+        /** Quantile of Gamma(shape alpha, rate alpha) at probability q, by
+         *  bisection in log(x) (robust for very small alpha). */
+        inline double gammaQuantile(double alpha, double q) {
+            double lo = -800.0, hi = 0.0;
+            while (regLowerGamma(alpha, alpha * std::exp(hi)) < q) hi += 1.0;
+            for (int it = 0; it < 200 && hi - lo > 1e-14; ++it) {
+                const double mid = 0.5 * (lo + hi);
+                if (regLowerGamma(alpha, alpha * std::exp(mid)) < q) lo = mid; else hi = mid;
+            }
+            return std::exp(0.5 * (lo + hi));
+        }
+
+        /** Mean rates of n equiprobable categories of Gamma(alpha, alpha)
+         *  (Yang 1994): r_k = n * [P(alpha+1, alpha x_k) - P(alpha+1, alpha x_{k-1})]
+         *  with x_k the k/n quantile; renormalized so the mean is exactly 1. */
+        inline bool discreteGammaMeanRates(double alpha, int n, double* rates, std::string& error) {
+            double prev = 0.0, sum = 0.0;
+            for (int k = 0; k < n; ++k) {
+                const double cum = (k == n - 1) ? 1.0 : regLowerGamma(alpha + 1.0, alpha * gammaQuantile(alpha, double(k + 1) / n));
+                rates[k] = n * (cum - prev);
+                prev = cum;
+                sum += rates[k];
+            }
+            for (int k = 0; k < n; ++k) {
+                rates[k] *= n / sum;
+                if (!std::isfinite(rates[k]) || rates[k] < 0.0) {
+                    error = "discrete gamma rates are not finite for alpha = " + std::to_string(alpha);
+                    return false;
+                }
+            }
+            return true;
+        }
     } // namespace gtr_detail
 
     /**
-     * Parse 'GTR{AC,AG,AT,CG,CT}+F{A,C,G,T}'. Exchangeabilities are relative to
-     * GT = 1. Frequencies are normalized after checking that they sum to 1
-     * within 0.01. Any other '+' component (e.g. +G4, +I, +R) is rejected.
+     * Parse a fixed GTR model string in IQ-TREE or RAxML-NG syntax:
+     *   GTR{AC,AG,AT,CG,CT}+F{A,C,G,T}[+G[n][m]{alpha}][+I{p}]
+     *   GTR{AC/AG/AT/CG/CT/GT}+FO{A/C/G/T}+G4m{alpha}, name = 1-1000  (RAxML-NG .bestModel)
+     * Five exchangeabilities are relative to GT = 1; six are divided by GT.
+     * Values may be separated by ',' or '/'. Base frequencies come from +F/+FO
+     * (explicit values, normalized after checking they sum to 1 within 0.01)
+     * or +FU/+FE (equal). +G uses n (default 4, at most GTR_MAX_CATS)
+     * mean-rate discrete-gamma categories; the 'm' suffix (mean) is accepted,
+     * other category modes are rejected. +I/+IO takes p in (0,1). Empirical
+     * frequencies without values (+FC, bare +F) and other modifiers (+R, +ASC,
+     * ...) are rejected. Text after a top-level ',' (RAxML-NG partition name
+     * and range) is ignored.
      */
-    inline bool parseGtrModel(const std::string& text, GtrModelSpec& spec, std::string& error) {
+    inline bool parseGtrModel(const std::string& textIn, GtrModelSpec& spec, std::string& error) {
+        std::string text = textIn;
+        {
+            int depth = 0;
+            for (size_t i = 0; i < text.size(); ++i) {
+                if (text[i] == '{') ++depth;
+                else if (text[i] == '}') --depth;
+                else if (text[i] == ',' && depth == 0) { text.resize(i); break; }
+            }
+        }
         size_t pos = 0;
         gtr_detail::skipSpace(text, pos);
         if (text.size() - pos < 3 ||
@@ -168,47 +269,103 @@ namespace MashPlacement
             return false;
         }
         pos += 3;
-        std::vector<double> rates, freqs;
+        std::vector<double> rates, freqs, values;
         if (!gtr_detail::parseList(text, pos, "GTR", rates, error)) return false;
+        if (rates.size() == 6) {
+            for (int i = 0; i < 5; ++i) rates[i] /= rates[5];
+            rates.pop_back();
+        }
         if (rates.size() != 5) {
-            error = "GTR{...} expects 5 exchangeabilities (AC,AG,AT,CG,CT; GT is fixed to 1), got " +
+            error = "GTR{...} expects 5 exchangeabilities (AC,AG,AT,CG,CT; GT fixed to 1) or 6 (AC,AG,AT,CG,CT,GT), got " +
                     std::to_string(rates.size());
             return false;
         }
-        gtr_detail::skipSpace(text, pos);
-        if (pos >= text.size()) {
-            error = "missing base frequencies: append +F{A,C,G,T}";
-            return false;
-        }
-        if (text[pos] != '+') {
-            error = "unexpected text after GTR{...}: '" + text.substr(pos) + "'";
-            return false;
-        }
-        size_t modStart = pos;
-        ++pos;
-        gtr_detail::skipSpace(text, pos);
-        if (pos >= text.size() || text[pos] != 'F' ||
-            (pos + 1 < text.size() && !std::isspace(static_cast<unsigned char>(text[pos + 1])) && text[pos + 1] != '{')) {
-            size_t end = text.find('+', pos);
-            error = "unsupported model modifier '" + text.substr(modStart, end == std::string::npos ? std::string::npos : end - modStart) +
-                    "': only GTR{...}+F{...} with a single rate across sites is supported";
-            return false;
-        }
-        ++pos;
-        if (!gtr_detail::parseList(text, pos, "F", freqs, error)) return false;
-        if (freqs.size() != 4) {
-            error = "F{...} expects 4 base frequencies (A,C,G,T), got " + std::to_string(freqs.size());
-            return false;
-        }
-        gtr_detail::skipSpace(text, pos);
-        if (pos < text.size()) {
-            if (text[pos] == '+') {
-                size_t end = text.find('+', pos + 1);
-                error = "unsupported model modifier '" + text.substr(pos, end == std::string::npos ? std::string::npos : end - pos) +
-                        "': only GTR{...}+F{...} with a single rate across sites is supported";
-            } else {
-                error = "unexpected text after F{...}: '" + text.substr(pos) + "'";
+        bool haveF = false, haveG = false, haveI = false;
+        int gammaCats = 0;
+        double alpha = 0.0, pInv = 0.0;
+        while (true) {
+            gtr_detail::skipSpace(text, pos);
+            if (pos >= text.size()) break;
+            if (text[pos] != '+') {
+                error = "unexpected text in model: '" + text.substr(pos) + "'";
+                return false;
             }
+            ++pos;
+            gtr_detail::skipSpace(text, pos);
+            size_t nameEnd = pos;
+            while (nameEnd < text.size() && std::isalnum(static_cast<unsigned char>(text[nameEnd]))) ++nameEnd;
+            std::string name = text.substr(pos, nameEnd - pos);
+            for (char& c : name) c = (char)std::toupper(static_cast<unsigned char>(c));
+            pos = nameEnd;
+            gtr_detail::skipSpace(text, pos);
+            const bool hasValues = pos < text.size() && text[pos] == '{';
+            if (name == "F" || name == "FO" || name == "FU" || name == "FE" || name == "FC" || name == "FQ") {
+                if (haveF) { error = "base frequencies given twice"; return false; }
+                haveF = true;
+                if (name == "FU" || name == "FE" || name == "FQ") {
+                    if (hasValues) { error = "+" + name + " takes no values"; return false; }
+                    freqs.assign(4, 0.25);
+                } else if (!hasValues) {
+                    error = "+" + name + " without values means empirical frequencies, which must be given explicitly: use +F{A,C,G,T}";
+                    return false;
+                } else if (name == "FC") {
+                    error = "+FC takes no values; use +F{A,C,G,T}";
+                    return false;
+                } else {
+                    if (!gtr_detail::parseList(text, pos, "F", freqs, error)) return false;
+                    if (freqs.size() != 4) {
+                        error = "F{...} expects 4 base frequencies (A,C,G,T), got " + std::to_string(freqs.size());
+                        return false;
+                    }
+                }
+            } else if (!name.empty() && name[0] == 'G') {
+                if (haveG) { error = "+G given twice"; return false; }
+                haveG = true;
+                size_t i = 1;
+                int n = 0;
+                while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) {
+                    n = n * 10 + (name[i] - '0');
+                    if (n > 1000) break;
+                    ++i;
+                }
+                if (i == 1) n = 4;
+                if (i < name.size() && name[i] == 'M' && i + 1 == name.size()) ++i;
+                if (i != name.size()) {
+                    error = "unsupported gamma modifier '+" + text.substr(nameEnd - name.size(), name.size()) +
+                            "': use +G{alpha}, +Gn{alpha} or +Gnm{alpha} (mean category rates)";
+                    return false;
+                }
+                if (n < 1 || n > GTR_MAX_CATS) {
+                    error = "+G category count must be between 1 and " + std::to_string(GTR_MAX_CATS) + ", got " + std::to_string(n);
+                    return false;
+                }
+                if (!hasValues) { error = "+G requires the shape parameter: +G" + std::to_string(n) + "{alpha}"; return false; }
+                if (!gtr_detail::parseList(text, pos, "G", values, error)) return false;
+                if (values.size() != 1) { error = "G{...} expects 1 value (alpha)"; return false; }
+                if (values[0] < 1e-3 || values[0] > 1e4) {
+                    error = "gamma shape alpha must be in [0.001, 10000], got " + std::to_string(values[0]);
+                    return false;
+                }
+                gammaCats = n;
+                alpha = values[0];
+            } else if (name == "I" || name == "IO") {
+                if (haveI) { error = "+I given twice"; return false; }
+                haveI = true;
+                if (!hasValues) { error = "+I requires the invariant proportion: +I{p}"; return false; }
+                if (!gtr_detail::parseList(text, pos, "I", values, error)) return false;
+                if (values.size() != 1 || !(values[0] < 1.0)) {
+                    error = "I{...} expects 1 proportion strictly between 0 and 1";
+                    return false;
+                }
+                pInv = values[0];
+            } else {
+                error = "unsupported model modifier '+" + name +
+                        "': supported are +F{...}/+FO{...}/+FU, +G[n][m]{alpha} and +I{p}";
+                return false;
+            }
+        }
+        if (!haveF) {
+            error = "missing base frequencies: append +F{A,C,G,T}";
             return false;
         }
         double sum = freqs[0] + freqs[1] + freqs[2] + freqs[3];
@@ -219,6 +376,9 @@ namespace MashPlacement
         for (int i = 0; i < 5; ++i) spec.rates[i] = rates[i];
         spec.rates[5] = 1.0;
         for (int i = 0; i < 4; ++i) spec.freqs[i] = freqs[i] / sum;
+        spec.gammaCats = gammaCats;
+        spec.alpha = alpha;
+        spec.pInv = pInv;
         return true;
     }
 
@@ -299,11 +459,46 @@ namespace MashPlacement
                 return false;
             }
         }
+        // Site-rate mixture: categories of the variable sites, scaled so the
+        // overall mean rate (invariant sites included) stays 1.
+        const double pInv = spec.pInv;
+        if (!(pInv >= 0.0 && pInv < 1.0)) {
+            error = "proportion of invariant sites must be in [0, 1)";
+            return false;
+        }
+        double gammaRates[GTR_MAX_CATS];
+        if (spec.gammaCats > 0) {
+            if (spec.gammaCats > GTR_MAX_CATS) { error = "too many gamma categories"; return false; }
+            if (!gtr_detail::discreteGammaMeanRates(spec.alpha, spec.gammaCats, gammaRates, error)) return false;
+            out.nCat = spec.gammaCats;
+        } else {
+            gammaRates[0] = 1.0;
+            out.nCat = 1;
+        }
+        double maxCatRate = 0.0;
+        for (int k = 0; k < GTR_MAX_CATS; ++k) {
+            if (k < out.nCat) {
+                out.catWeight[k] = (1.0 - pInv) / out.nCat;
+                out.catRate[k] = gammaRates[k] / (1.0 - pInv);
+                maxCatRate = std::fmax(maxCatRate, out.catRate[k]);
+            } else {
+                out.catWeight[k] = 0.0;
+                out.catRate[k] = 0.0;
+            }
+            out.catWeightF[k] = (float)out.catWeight[k];
+            out.catRateF[k] = (float)out.catRate[k];
+        }
+        for (int b = 0; b < GTR_NUM_BINS; ++b) {
+            out.limit[b] = (pInv > 0.0) ? pInv * out.atZero[b] + (1.0 - pInv) * out.stationary[b] : out.stationary[b];
+            out.limitF[b] = (float)out.limit[b];
+        }
+
         out.maxRate = 0.0;
         for (int m = 0; m < GTR_NUM_RATES; ++m) {
             out.maxRate = std::fmax(out.maxRate, -out.eigenvalues[m]);
             out.eigenvaluesF[m] = (float)out.eigenvalues[m];
         }
+        out.maxRate *= maxCatRate;
         out.maxRateF = (float)out.maxRate;
         for (int b = 0; b < GTR_NUM_BINS; ++b) {
             out.stationaryF[b] = (float)out.stationary[b];
@@ -325,7 +520,7 @@ namespace MashPlacement
             if (hasModel) { message = "--gtr-model is only valid with -d 7 (GTR)."; return false; }
             return true;
         }
-        if (!hasModel) { message = "-d 7 (GTR) requires --gtr-model 'GTR{AC,AG,AT,CG,CT}+F{A,C,G,T}'."; return false; }
+        if (!hasModel) { message = "-d 7 (GTR) requires --gtr-model 'GTR{AC,AG,AT,CG,CT}+F{A,C,G,T}[+G4{alpha}][+I{p}]'."; return false; }
         if (isProtein) { message = "-d 7 (GTR) supports nucleotide sequences only; remove --protein/--protein-reduced/--protein-murphy8."; return false; }
         if (inputFormat != "m") { message = "-d 7 (GTR) requires aligned sequences (-i m)."; return false; }
         GtrModelSpec spec;
@@ -334,10 +529,18 @@ namespace MashPlacement
             message = "invalid --gtr-model: " + error;
             return false;
         }
-        char buf[256];
-        std::snprintf(buf, sizeof buf, "GTR model: rates AC=%g AG=%g AT=%g CG=%g CT=%g GT=1, freqs A=%g C=%g G=%g T=%g",
-                      spec.rates[0], spec.rates[1], spec.rates[2], spec.rates[3], spec.rates[4],
-                      spec.freqs[0], spec.freqs[1], spec.freqs[2], spec.freqs[3]);
+        char buf[512];
+        int len = std::snprintf(buf, sizeof buf, "GTR model: rates AC=%g AG=%g AT=%g CG=%g CT=%g GT=1, freqs A=%g C=%g G=%g T=%g",
+                                spec.rates[0], spec.rates[1], spec.rates[2], spec.rates[3], spec.rates[4],
+                                spec.freqs[0], spec.freqs[1], spec.freqs[2], spec.freqs[3]);
+        if (spec.gammaCats > 0 && len > 0 && len < (int)sizeof buf) {
+            len += std::snprintf(buf + len, sizeof buf - len, ", +G%d alpha=%g (category rates", spec.gammaCats, spec.alpha);
+            for (int k = 0; k < params.nCat && len > 0 && len < (int)sizeof buf; ++k)
+                len += std::snprintf(buf + len, sizeof buf - len, " %.4g", params.catRate[k] * (1.0 - spec.pInv));
+            if (len > 0 && len < (int)sizeof buf) len += std::snprintf(buf + len, sizeof buf - len, ")");
+        }
+        if (spec.pInv > 0.0 && len > 0 && len < (int)sizeof buf)
+            std::snprintf(buf + len, sizeof buf - len, ", +I pinv=%g", spec.pInv);
         message = buf;
         return true;
     }
@@ -347,7 +550,7 @@ namespace MashPlacement
     inline void requireGtrModel(const ParamT& params) {
         if (params.distanceType != DIST_GTR) return;
         if (!params.gtrReady)
-            throw std::runtime_error("GTR distance (-d 7) requires a model; supply --gtr-model 'GTR{...}+F{...}'");
+            throw std::runtime_error("GTR distance (-d 7) requires a model; supply --gtr-model 'GTR{...}+F{...}[+G4{alpha}][+I{p}]'");
         if (params.isProtein)
             throw std::runtime_error("GTR distance (-d 7) supports nucleotide alignments only");
     }
