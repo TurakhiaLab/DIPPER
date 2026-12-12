@@ -1363,6 +1363,77 @@ void MashPlacement::KPlacementDeviceArrays::endIterativePlacement()
 
 // -----------------------------------------------------------------------------
 
+namespace {
+/* Path queries on a tree that does not change: index every node once (parent,
+ * edge to parent, depth from a fixed root), then answer each query by walking
+ * both ends up to their lowest common ancestor. Returns exactly what
+ * UnrootedTree::edgesBetween returns (the unique path, ordered from the first
+ * node to the second, each edge oriented along the path), in time
+ * proportional to the path length instead of a breadth-first search of the
+ * whole tree. */
+class TreePathIndex {
+public:
+    explicit TreePathIndex(const UnrootedTree* t) : m_tree(t) {
+        UnrootedNode* root = t->getNode(t->getRoot());
+        std::vector<UnrootedNode*> stack{root};
+        m_info[root] = {nullptr, 0.0, -1, 0};
+        while (!stack.empty()) {
+            UnrootedNode* u = stack.back();
+            stack.pop_back();
+            const Info& iu = m_info[u];
+            UnrootedNode* up = iu.parent;
+            int depth = iu.depth;
+            for (const auto& nb : u->neighbors) {
+                if (nb.node == up) continue;
+                m_info[nb.node] = {u, nb.length, nb.edge_id, depth + 1};
+                stack.push_back(nb.node);
+            }
+        }
+    }
+
+    std::vector<UnrootedEdge> edgesBetween(const std::string& name1, const std::string& name2) const {
+        std::vector<UnrootedEdge> path;
+        UnrootedNode* u1 = m_tree->getNode(name1);
+        UnrootedNode* u2 = m_tree->getNode(name2);
+        if (!u1 || !u2 || u1 == u2) return path;
+        std::vector<UnrootedEdge> down;  // u2 side, collected upwards
+        UnrootedNode* a = u1;
+        UnrootedNode* b = u2;
+        const Info* ia = &m_info.at(a);
+        const Info* ib = &m_info.at(b);
+        while (a != b) {
+            if (ia->depth >= ib->depth) {
+                // the edge as seen from a's side: a -> parent
+                path.push_back({a, ia->parent, lengthFrom(a, ia->parent, ia->edge_id), ia->edge_id});
+                a = ia->parent;
+                ia = &m_info.at(a);
+            } else {
+                down.push_back({ib->parent, b, lengthFrom(ib->parent, b, ib->edge_id), ib->edge_id});
+                b = ib->parent;
+                ib = &m_info.at(b);
+            }
+        }
+        path.insert(path.end(), down.rbegin(), down.rend());
+        return path;
+    }
+
+private:
+    struct Info { UnrootedNode* parent; double len; int edge_id; int depth; };
+
+    /* edgesBetween reports the length stored on the neighbour entry of the
+     * edge's first node; look it up the same way so results are identical. */
+    static double lengthFrom(UnrootedNode* from, UnrootedNode* to, int edge_id) {
+        for (const auto& nb : from->neighbors) {
+            if (nb.node == to && nb.edge_id == edge_id) return nb.length;
+        }
+        return 0.0;
+    }
+
+    const UnrootedTree* m_tree;
+    std::unordered_map<UnrootedNode*, Info> m_info;
+};
+}  // namespace
+
 void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
     Param& params,
     const MashDeviceArrays& mashDeviceArrays,
@@ -1376,6 +1447,9 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
     std::unordered_map<int, int> bidirEdgeMap;
     std::unordered_map<int, std::pair<UnrootedNode*, UnrootedNode*>> edgeToUnrooted;
     std::unordered_map<int, bool> visistedEdges;
+    /* t does not change in this function: answer its many path queries from a
+     * one-time index rather than a breadth-first search of the tree each time */
+    TreePathIndex paths(t);
 
     
     int * d_id;
@@ -1463,12 +1537,12 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
     UnrootedNode* rootNode = t->getNode(t->getRoot());
     UnrootedNode* node0 = t->getNode(names[0]);
     UnrootedNode* node1 = t->getNode(names[1]);
-    std::vector<UnrootedEdge> edges = t->edgesBetween(names[0], t->getRoot());
+    std::vector<UnrootedEdge> edges = paths.edgesBetween(names[0], t->getRoot());
     for (auto &e : edges) {
         visistedEdges[e.edge_id] = true;
         edgeMapOldToNew[e.edge_id] = 0;
     }
-    edges = t->edgesBetween(names[1], t->getRoot());
+    edges = paths.edgesBetween(names[1], t->getRoot());
     for (auto &e : edges) {
         visistedEdges[e.edge_id] = true;
         edgeMapOldToNew[e.edge_id] = 1;
@@ -1526,7 +1600,7 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
 
     int targetSize = (this->backboneSize > 0) ? this->backboneSize : numSequences;
     for (int i = bd; i < targetSize; i++) {
-        std::vector<UnrootedEdge> edges = t->edgesBetween(names[i], names[i - 1]);
+        std::vector<UnrootedEdge> edges = paths.edgesBetween(names[i], names[i - 1]);
 
         int oldedgeIdToAttach = -1;
         UnrootedNode* attachNode = nullptr;
@@ -1592,10 +1666,10 @@ void MashPlacement::KPlacementDeviceArrays::estimateBranchLengthsFromTopology(
         UnrootedNode* u_y = edgeToUnrooted[eid].second;
         UnrootedNode* tipNode = t->getNode(names[i]);
 
-        for (const auto &e : t->edgesBetween(u_x->name, attachNode->name)) {
+        for (const auto &e : paths.edgesBetween(u_x->name, attachNode->name)) {
             edgeMapOldToNew[e.edge_id] = eid;
         }
-        for (const auto &e : t->edgesBetween(u_y->name, attachNode->name)) {
+        for (const auto &e : paths.edgesBetween(u_y->name, attachNode->name)) {
             edgeMapOldToNew[e.edge_id] = otherDir;
         }
         for (size_t k = 0; k < firstVisitedIdx; k++) {
