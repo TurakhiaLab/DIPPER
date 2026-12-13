@@ -528,11 +528,11 @@ __device__ void calculateParamsDC_TAMURA(int tarRowId, int curRowId, int seqLen,
             int et=(vt>>(j*4))&15, ec=(vc>>(j*4))&15;
             if(et>=4||ec>=4) continue;
             tot++;
+            if(ec==1||ec==2) gc1++;
+            if(et==1||et==2) gc2++;
             if(et==ec) continue;
             if(et%2==ec%2) p++;
             else q++;
-            if(ec==1||ec==2) gc1++;
-            if(et==1||et==2) gc2++;
         }
     }
 }
@@ -559,17 +559,17 @@ __device__ void calculateParamsDCParallel_TAMURA(int tarRowId, int curRowId, int
     sharedGC2[tx] = 0;
     
 
-    for(int i=tx;i<compLen;i+512){
+    for(int i=tx;i<compLen;i+=512){
         long long vt=compressedSeqs[px+i], vc=compressedSeqs[py+i];
         for(int j=0;j<16&&i*16+j<seqLen;j++){
             int et=(vt>>(j*4))&15, ec=(vc>>(j*4))&15;
             if(et>=4||ec>=4) continue;
             sharedTot[tx]++;
+            if(ec==1||ec==2) sharedGC1[tx]++;
+            if(et==1||et==2) sharedGC2[tx]++;
             if(et==ec) continue;
             if(et%2==ec%2) sharedP[tx]++;
             else sharedQ[tx]++;
-            if(ec==1||ec==2) sharedGC1[tx]++;
-            if(et==1||et==2) sharedGC2[tx]++;
         }
     }
 
@@ -605,11 +605,11 @@ __device__ void calculateParamsBatchDC_TAMURA(int tarRowId, int curRowId, int se
             int et=(vt>>(j*4))&15, ec=(vc>>(j*4))&15;
             if(et>=4||ec>=4) continue;
             tot++;
+            if(ec==1||ec==2) gc1++;
+            if(et==1||et==2) gc2++;
             if(et==ec) continue;
             if(et%2==ec%2) p++;
             else q++;
-            if(ec==1||ec==2) gc1++;
-            if(et==1||et==2) gc2++;
         }
     }
 }
@@ -636,17 +636,17 @@ __device__ void calculateParamsBatchDCParallel_TAMURA(int tarRowId, int curRowId
     sharedGC2[tx] = 0;
     
     
-    for(int i=tx;i<compLen;i++){
+    for(int i=tx;i<compLen;i+=512){
         long long vt=compressedSeqs[px+i], vc=compressedSeqsConst[py+i];
         for(int j=0;j<16&&i*16+j<seqLen;j++){
             int et=(vt>>(j*4))&15, ec=(vc>>(j*4))&15;
             if(et>=4||ec>=4) continue;
             sharedTot[tx]++;
+            if(ec==1||ec==2) sharedGC1[tx]++;
+            if(et==1||et==2) sharedGC2[tx]++;
             if(et==ec) continue;
             if(et%2==ec%2) sharedP[tx]++;
             else sharedQ[tx]++;
-            if(ec==1||ec==2) sharedGC1[tx]++;
-            if(et==1||et==2) sharedGC2[tx]++;
         }
     }
 

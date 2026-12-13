@@ -237,11 +237,11 @@ void calculateParams_TAMURA(int tarRowId, int curRowId, int seqLen, uint64_t * c
             int et=(vt>>(j*4))&15, ec=(vc>>(j*4))&15;
             if(et>=4||ec>=4) continue;
             tot++;
+            if(ec==1||ec==2) gc1++;
+            if(et==1||et==2) gc2++;
             if(et==ec) continue;
             if(et%2==ec%2) p++;
             else q++;
-            if(ec==1||ec==2) gc1++;
-            if(et==1||et==2) gc2++;
         }
     }
 }
@@ -255,11 +255,11 @@ void calculateParamsParallel_TAMURA(int tarRowId, int curRowId, int seqLen, uint
             int et=(vt>>(j*4))&15, ec=(vc>>(j*4))&15;
             if(et>=4||ec>=4) continue;
             tot++;
+            if(ec==1||ec==2) gc1++;
+            if(et==1||et==2) gc2++;
             if(et==ec) continue;
             if(et%2==ec%2) p++;
             else q++;
-            if(ec==1||ec==2) gc1++;
-            if(et==1||et==2) gc2++;
         }
     }
 }
