@@ -363,11 +363,11 @@ __device__ void calculateParams_TAMURA(int tarRowId, int curRowId, int seqLen, u
             int et=(vt>>(j*4))&15, ec=(vc>>(j*4))&15;
             if(et>=4||ec>=4) continue;
             tot++;
+            if(ec==1||ec==2) gc1++;
+            if(et==1||et==2) gc2++;
             if(et==ec) continue;
             if(et%2==ec%2) p++;
             else q++;
-            if(ec==1||ec==2) gc1++;
-            if(et==1||et==2) gc2++;
         }
     }
 }
@@ -379,11 +379,11 @@ __device__ void calculateParamsParallel_TAMURA(int tarRowId, int curRowId, int s
     long long px=1ll*curRowId*compLen, py=1ll*tarRowId*compLen;
 
     // create a shared memory array to store results
-    __shared__ int sharedP[512];
-    __shared__ int sharedQ[512];
-    __shared__ int sharedTot[512];
-    __shared__ int sharedGC1[512];
-    __shared__ int sharedGC2[512];
+    __shared__ int sharedP[1024];
+    __shared__ int sharedQ[1024];
+    __shared__ int sharedTot[1024];
+    __shared__ int sharedGC1[1024];
+    __shared__ int sharedGC2[1024];
     sharedP[tx] = 0;
     sharedQ[tx] = 0;
     sharedTot[tx] = 0;
@@ -392,22 +392,22 @@ __device__ void calculateParamsParallel_TAMURA(int tarRowId, int curRowId, int s
     if (tx >= compLen) {
         return; // If thread index is out of bounds, exit early
     }
-    for (int i=tx; i<compLen; i+=512) {
+    for (int i=tx; i<compLen; i+=1024) {
         long long vt=compressedSeqs[px+i], vc=compressedSeqs[py+i];
         for(int j=0;j<16&&i*16+j<seqLen;j++){
             int et=(vt>>(j*4))&15, ec=(vc>>(j*4))&15;
             if(et>=4||ec>=4) continue;
             sharedTot[tx]++;
+            if(ec==1||ec==2) sharedGC1[tx]++;
+            if(et==1||et==2) sharedGC2[tx]++;
             if(et==ec) continue;
             if(et%2==ec%2) sharedP[tx]++;
             else sharedQ[tx]++;
-            if(ec==1||ec==2) sharedGC1[tx]++;
-            if(et==1||et==2) sharedGC2[tx]++;
         }
     }
     __syncthreads();
     // reduce the results in shared memory
-    for (int stride = 512 / 2; stride > 0; stride /= 2) {
+    for (int stride = 1024 / 2; stride > 0; stride /= 2) {
         if (tx < stride) {
             sharedP[tx] += sharedP[tx + stride];
             sharedQ[tx] += sharedQ[tx + stride];
